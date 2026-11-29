@@ -144,6 +144,65 @@ class ResizeV7Tests(unittest.TestCase):
         self.assertIn("cta", meta["elements"])
         self.assertNotIn("fine", meta["elements"])
 
+    def test_story_keeps_copy_inside_overlay_bands_after_editing(self):
+        from app.main import placement_overlay_zones
+
+        width, height = 540, 960
+        box = r7.placement_content_box(width, height, placement_overlay_zones("story-image"))
+        self.assertEqual(box, (0, 154, 540, 729))
+        original = r7.compose(self.model, width, height, content_box=box)
+        edited = r7.compose_adjusted(self.model, width, height, zoom=1.7, dx=24, dy=-24, content_box=box)
+        for image, meta in (original, edited):
+            self.assertEqual(image.size, (width, height))
+            self.assertEqual(meta["safeContentBox"], list(box))
+            self.assertIn("head", meta["elements"])
+            self.assertIn("cta", meta["elements"])
+            pixels = np.asarray(image)
+            _, top, _, bottom = box
+            # The photographic band continues the lighting gradient, without source copy.
+            self.assertLess(np.abs(pixels[top - 1].astype(int) - pixels[top]).max(), 5)
+            self.assertLess(pixels[:top].max(), 220)
+            self.assertTrue(np.all(pixels[bottom:] == pixels[bottom - 1]))
+
+    def test_landscape_keeps_the_offer_and_excludes_the_adchoices_corner(self):
+        from app.main import placement_overlay_zones
+
+        box = r7.placement_content_box(1200, 628, placement_overlay_zones("google-responsive-landscape"))
+        image, meta = r7.compose(self.model, 1200, 628, content_box=box)
+        self.assertTrue(meta["badgesInScene"])
+        self.assertEqual(meta["safeContentBox"], [0, 76, 1200, 628])
+        # White badge pixels remain on the right side of the photographic panel.
+        self.assertGreater((np.asarray(image)[box[1]:, 400:meta["sceneWidth"]].min(axis=2) > 225).sum(), 100)
+
+    def test_extension_preserves_the_fitted_pixels_and_continues_the_gradient(self):
+        ramp = np.repeat(np.arange(80, 120, dtype=np.uint8)[:, None, None], 12, axis=1)
+        source = np.repeat(ramp, 3, axis=2)
+        result = np.asarray(r7.extend_to_frame(Image.fromarray(source), 20, 60, 4, 10))
+        np.testing.assert_array_equal(result[10:50, 4:16], source)
+        self.assertLess(result[0, 8, 0], source[0, 0, 0])
+        self.assertGreater(result[-1, 8, 0], source[-1, 0, 0])
+
+    def test_leaderboard_retains_only_primary_copy(self):
+        image, meta = r7.compose(self.model, 728, 90)
+        self.assertEqual(image.size, (728, 90))
+        self.assertEqual(meta["elements"], ["head", "cta"])
+        self.assertTrue(meta["bannerSceneShown"])
+
+    def test_safe_scene_encloses_hero_after_zoom_and_pan(self):
+        safe = (20, 30, 240, 165)
+        token = r7.SCENE_ADJUST.set({"zoom": 2.0, "dx": 40, "dy": -40})
+        try:
+            scene = r7.place_scene(self.model, 260, 180, safe, with_badges=False)
+        finally:
+            r7.SCENE_ADJUST.reset(token)
+        x0, y0, x1, y1 = self.model.hero_box
+        ox, oy = scene.offset
+        scale = scene.scale
+        self.assertGreaterEqual(x0 * scale + ox, safe[0] - 0.01)
+        self.assertGreaterEqual(y0 * scale + oy, safe[1] - 0.01)
+        self.assertLessEqual(x1 * scale + ox, safe[2] + 0.01)
+        self.assertLessEqual(y1 * scale + oy, safe[3] + 0.01)
+
     def test_upscale_keeps_layout_and_sharp_copy(self):
         image, meta = r7.compose(self.model, 1200, 2400)
         self.assertEqual(meta["family"], "same-aspect")

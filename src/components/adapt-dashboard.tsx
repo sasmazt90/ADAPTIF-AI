@@ -70,6 +70,8 @@ type PipelineOutput = {
   language?: string | null;
   source_language?: string | null;
   translated_text?: string;
+  safe_zone_warnings?: string[];
+  debug?: { resizedAsset?: string; renderMeta?: { safeContentBox?: number[] } };
   extracted_blocks?: Array<{ text: string; translated_text?: string | null; translate?: boolean }>;
 };
 type PipelineResult = {
@@ -223,10 +225,6 @@ function mergeFiles(current: File[], incoming: File[]) {
     }
   }
   return merged;
-}
-
-function overlaps(zone: Placement["safeZones"][number], box: { x: number; y: number; width: number; height: number }) {
-  return zone.x < box.x + box.width && zone.x + zone.width > box.x && zone.y < box.y + box.height && zone.y + zone.height > box.y;
 }
 
 function Brand() {
@@ -503,12 +501,12 @@ function LandingPage({
 function Creative({ placement, copy, mode, x, y, opacity, scale, fit, imageUrl }: { placement: Placement; copy: string; mode: Mode; x: number; y: number; opacity: number; scale: number; fit: FitMode; imageUrl?: string }) {
   const box = placement.ratio === "9:16" ? { x: 10 + x, y: 34 + y, width: 62, height: 14 } : { x: 9 + x, y: 34 + y, width: 58, height: 18 };
   return (
-    <div className="relative h-full w-full overflow-hidden bg-[#f0d553]" style={{ aspectRatio: `${placement.width} / ${placement.height}` }}>
+    <div className="relative w-full overflow-hidden bg-[#f0d553]" style={{ aspectRatio: `${placement.width} / ${placement.height}` }}>
       {imageUrl ? (
         <img
           src={imageUrl}
           alt="Generated output"
-          className={["absolute inset-0 h-full w-full", fit === "contain" ? "object-contain bg-[#f7f4ed]" : fit === "fill" ? "object-fill" : "object-cover"].join(" ")}
+          className="absolute inset-0 h-full w-full bg-[#f7f4ed] object-contain"
           style={{ transform: `translate(${x}px, ${y}px) scale(${scale / 100})`, transformOrigin: "center center" }}
         />
       ) : (
@@ -672,7 +670,7 @@ function ResizeAssetPreview({ output }: { output?: PipelineOutput | null }) {
       {output?.download_url ? (
         <div className="grid gap-3">
           <div className="overflow-auto rounded-md border border-[#151515]/10 bg-white p-3 shadow-sm">
-            <img src={output.download_url} alt="Resized output" className="block h-auto max-h-[760px] max-w-full object-contain" />
+            <img src={output.debug?.resizedAsset ?? output.download_url} alt="Resized output" className="block h-auto max-h-[760px] max-w-full object-contain" />
           </div>
           <div className="mx-auto rounded-md bg-[#111] px-3 py-2 text-[10px] font-semibold text-white">
             {output.width}x{output.height} resized asset
@@ -752,10 +750,10 @@ function ProcessingProgress({ progress }: { progress: RunProgress }) {
   );
 }
 
-function PhoneChrome({ children, dark = false }: { children: ReactNode; dark?: boolean }) {
+function PhoneChrome({ children, dark = false, story = false }: { children: ReactNode; dark?: boolean; story?: boolean }) {
   return (
-    <div className="mx-auto h-[610px] w-[282px] shrink-0 overflow-hidden rounded-[42px] border-[10px] border-[#111] bg-[#111] shadow-2xl">
-      <div className={["relative h-full w-full overflow-hidden rounded-[31px]", dark ? "bg-[#050506]" : "bg-white"].join(" ")}>
+    <div className={["mx-auto w-full max-w-[282px] shrink-0 overflow-hidden rounded-[42px] border-[10px] border-[#111] bg-[#111] shadow-2xl", story ? "" : "h-[610px]"].join(" ")}>
+      <div className={["relative h-full w-full overflow-hidden rounded-[31px]", dark ? "bg-[#050506]" : "bg-white", story ? "aspect-[9/16] !h-auto" : ""].join(" ")}>
         <div className="pointer-events-none absolute left-1/2 top-2 z-30 h-6 w-24 -translate-x-1/2 rounded-full bg-black/90" />
         {children}
       </div>
@@ -816,15 +814,21 @@ function InstagramActionBar() {
   );
 }
 
-function Preview({ placement, mode, device, copy, x, y, opacity, scale, fit, imageUrl, metadata, previewTemplateId }: { placement: Placement; mode: Mode; device: Device; copy: string; x: number; y: number; opacity: number; scale: number; fit: FitMode; imageUrl?: string; metadata: PreviewMetadata; previewTemplateId?: PreviewTemplateKind }) {
+function Preview({ placement, mode, device, copy, x, y, opacity, scale, fit, imageUrl, metadata, previewTemplateId, output }: { placement: Placement; mode: Mode; device: Device; copy: string; x: number; y: number; opacity: number; scale: number; fit: FitMode; imageUrl?: string; metadata: PreviewMetadata; previewTemplateId?: PreviewTemplateKind; output?: PipelineOutput | null }) {
   const template = placementPreviewTemplates[placement.id] ?? placementPreviewTemplates["custom-display"];
   const shellTemplateId = previewTemplateId ?? template.id;
-  const box = placement.ratio === "9:16" ? { x: 9 + x, y: 28 + y, width: 65, height: 24 } : { x: 8 + x, y: 30 + y, width: 62, height: 26 };
-  const warnings = placement.safeZones.filter((zone) => overlaps(zone, box));
+  const warnings = output?.safe_zone_warnings ?? [];
+  const status = warnings.length
+    ? warnings.join(" ")
+    : output?.debug?.renderMeta?.safeContentBox
+      ? "Safe area applied"
+      : placement.safeZones.length && output
+        ? "Safe area unverified"
+        : null;
   const carouselAssets = metadata.carouselAssets?.filter(Boolean) ?? [];
   const creativeMode = metadata.creativeMode ?? "single";
   const carouselWarning = template.supportsCarousel && creativeMode === "carousel" && carouselAssets.length < 2;
-  const activeImageUrl = creativeMode === "single" ? (carouselAssets[0] ?? imageUrl) : imageUrl;
+  const activeImageUrl = output?.debug?.resizedAsset ?? imageUrl;
   const asset = (
     <AssetSurface
       placement={placement}
@@ -879,23 +883,23 @@ function Preview({ placement, mode, device, copy, x, y, opacity, scale, fit, ima
     );
   } else if (shellTemplateId === "story_image") {
     shell = (
-      <PhoneChrome dark>
-        <div className="relative h-full">
-          <div className="absolute inset-x-4 top-4 z-20 flex gap-1">{Array.from({ length: 4 }).map((_, index) => <span key={index} className={["h-1 flex-1 rounded-full", index === 0 ? "bg-white" : "bg-white/35"].join(" ")} />)}</div>
-          <div className="absolute left-4 right-4 top-9 z-20 flex items-center justify-between text-white">
+      <PhoneChrome dark story>
+        <div className="relative aspect-[9/16]">
+          <div className="absolute inset-x-4 top-[3%] z-20 flex gap-1">{Array.from({ length: 4 }).map((_, index) => <span key={index} className={["h-1 flex-1 rounded-full", index === 0 ? "bg-white" : "bg-white/35"].join(" ")} />)}</div>
+          <div className="absolute inset-x-4 top-[6%] z-20 flex items-center justify-between text-white">
             <div className="flex items-center gap-2">
               <div className="rounded-full bg-gradient-to-tr from-[#f7b733] via-[#d62976] to-[#4f5bd5] p-[2px]">
-                <BrandAvatar label={metadata.brandName} className="h-9 w-9 border-2 border-black/20" />
+                <BrandAvatar label={metadata.brandName} className="h-7 w-7 border border-black/20" />
               </div>
               <div><p className="text-[13px] font-bold leading-4">{metadata.username}</p><p className="text-[10px] text-white/75">{metadata.sponsorLabel}</p></div>
             </div>
             <X className="h-6 w-6" />
           </div>
           <div className="absolute inset-0">{asset}</div>
-          <div className="absolute inset-x-7 bottom-20 z-20 grid place-items-center">
-            <button type="button" className="rounded-full bg-white px-7 py-3 text-[14px] font-black text-[#111] shadow-lg">{metadata.ctaText}</button>
+          <div className="absolute inset-x-5 bottom-0 z-20 flex h-[24%] flex-col items-center justify-evenly text-white">
+            <button type="button" className="max-w-full truncate rounded-full bg-white px-5 py-2 text-xs font-black text-[#111] shadow-lg">{metadata.ctaText}</button>
+            <div className="w-full rounded-full border border-white/55 px-4 py-2 text-xs font-semibold">Send message</div>
           </div>
-          <div className="absolute inset-x-5 bottom-5 z-20 rounded-full border border-white/55 px-5 py-3 text-[13px] font-semibold text-white">Send message</div>
         </div>
       </PhoneChrome>
     );
@@ -1219,11 +1223,11 @@ function Preview({ placement, mode, device, copy, x, y, opacity, scale, fit, ima
     );
   } else if (shellTemplateId === "snap_story_ad") {
     shell = (
-      <PhoneChrome dark>
-      <div className="relative h-full bg-[#fffc00]">
-        <div className="absolute inset-x-4 top-3 z-20 flex gap-1">{Array.from({ length: 4 }).map((_, index) => <span key={index} className={["h-1 flex-1 rounded-full", index === 0 ? "bg-white" : "bg-white/35"].join(" ")} />)}</div>
+      <PhoneChrome dark story>
+      <div className="relative aspect-[9/16] bg-[#fffc00]">
+        <div className="absolute inset-x-4 top-[3%] z-20 flex gap-1">{Array.from({ length: 4 }).map((_, index) => <span key={index} className={["h-1 flex-1 rounded-full", index === 0 ? "bg-white" : "bg-white/35"].join(" ")} />)}</div>
         <div className="absolute inset-0">{asset}</div>
-        <div className="absolute left-4 right-4 top-6 z-20 flex justify-between text-[10px] font-bold text-white"><span>{metadata.brandName}</span><span>{metadata.sponsorLabel}</span></div>
+        <div className="absolute inset-x-4 top-[6%] z-20 flex justify-between text-[10px] font-bold text-white"><span>{metadata.brandName}</span><span>{metadata.sponsorLabel}</span></div>
         <div className="absolute bottom-4 left-6 right-6 z-20 rounded-full bg-white px-3 py-2 text-center text-[10px] font-black">{metadata.ctaText}</div>
       </div>
       </PhoneChrome>
@@ -1264,7 +1268,7 @@ function Preview({ placement, mode, device, copy, x, y, opacity, scale, fit, ima
     );
   } else if (shellTemplateId === "gdn_300x250") {
     shell = (
-      <div className="mx-auto w-[300px] overflow-hidden rounded-xl border border-[#d3d7df] bg-white shadow-xl">
+      <div className="mx-auto w-full max-w-[300px] overflow-hidden rounded-xl border border-[#d3d7df] bg-white shadow-xl">
         <div className="flex items-center justify-between border-b border-[#eef2f7] bg-[#f7f8fb] px-3 py-2 text-[10px] font-semibold text-[#667085]"><span>Display Ad</span><span>Ad</span></div>
         <div className="p-2">{framedCreative}</div>
       </div>
@@ -1277,13 +1281,13 @@ function Preview({ placement, mode, device, copy, x, y, opacity, scale, fit, ima
     );
   } else if (shellTemplateId === "gdn_160x600") {
     shell = (
-      <div className="mx-auto w-[184px] overflow-hidden rounded-xl border border-[#d3d7df] bg-white shadow-xl">
+      <div className="mx-auto w-full max-w-[184px] overflow-hidden rounded-xl border border-[#d3d7df] bg-white shadow-xl">
         <div className="p-2">{framedCreative}</div>
       </div>
     );
   } else if (shellTemplateId === "gdn_320x50") {
     shell = (
-      <div className="mx-auto w-[344px] overflow-hidden rounded-xl border border-[#d3d7df] bg-white shadow-xl">
+      <div className="mx-auto w-full max-w-[344px] overflow-hidden rounded-xl border border-[#d3d7df] bg-white shadow-xl">
         <div className="p-2">{framedCreative}</div>
       </div>
     );
@@ -1324,11 +1328,11 @@ function Preview({ placement, mode, device, copy, x, y, opacity, scale, fit, ima
   }
 
   return (
-    <div className="flex min-h-[300px] flex-col justify-center gap-2 overflow-visible bg-[#f3f0e8] p-4">
+    <div className="flex w-full min-w-0 flex-col justify-center gap-3 bg-[#f3f0e8] p-4">
       {shell}
-      <div className="mx-auto flex w-full max-w-[540px] justify-between rounded-md bg-[#111] px-3 py-2 text-[10px] text-white">
+      <div className="mx-auto flex w-full max-w-[540px] flex-wrap justify-between gap-2 rounded-md bg-[#111] px-3 py-2 text-xs text-white">
         <span>{template.placementType} / {placement.width}x{placement.height}</span>
-        <span className={warnings.length || carouselWarning ? "text-[#ffcf4a]" : "text-[#7ee1c6]"}>{carouselWarning ? "Carousel assets missing" : warnings.length ? `${warnings.length} safe-zone warning` : "Safe zone clear"}</span>
+        {carouselWarning || status ? <span className={warnings.length || carouselWarning ? "text-[#ffcf4a]" : "text-white"}>{carouselWarning ? "Carousel assets missing" : status}</span> : null}
       </div>
     </div>
   );
@@ -1465,13 +1469,16 @@ export function AdaptDashboard() {
   const activePlacement = useMemo(() => {
     const placement = placements.find((p) => p.id === activePlacementId) ?? placements[0];
     if (placement.id !== "custom-display") return placement;
+    const output = result?.outputs.find((asset) => asset.placement_id === placement.id);
+    const width = output?.width ?? customWidth;
+    const height = output?.height ?? customHeight;
     return {
       ...placement,
-      width: customWidth,
-      height: customHeight,
-      ratio: `${customWidth}x${customHeight}`,
+      width,
+      height,
+      ratio: `${width}x${height}`,
     };
-  }, [activePlacementId, customHeight, customWidth]);
+  }, [activePlacementId, customHeight, customWidth, result]);
   const activePreviewVariants = previewVariantsForPlacement(activePlacement.id);
   const activePreviewVariant = activePreviewVariants.find((variant) => variant.id === activePreviewVariantId) ?? activePreviewVariants[0];
   const currentUserEmail = authUser?.email ?? userId;
@@ -1492,17 +1499,14 @@ export function AdaptDashboard() {
   const resizeSourceNames = useMemo(() => Array.from(new Set((result?.outputs ?? []).map((output) => output.source_name))).filter(Boolean), [result]);
   const effectiveResizeSource = activeResizeSource || resizeSourceNames[0] || "";
   const activeResizeOutput = result?.outputs.find((output) => output.placement_id === activePlacementId && output.source_name === effectiveResizeSource)
-    ?? result?.outputs.find((output) => output.source_name === effectiveResizeSource)
-    ?? activeOutput;
+    ?? null;
   const carouselPreviewAssets = useMemo(() => {
     if (!result) return [];
-    const placementOutputs = (result.outputs ?? [])
+    return result.outputs
       .filter((output) => output.placement_id === activePlacementId)
-      .map((output) => output.download_url)
-      .filter(Boolean);
-    if (placementOutputs.length > 1) return placementOutputs.slice(0, 6);
-    return files.map((file) => filePreviewUrls[file.name]).filter(Boolean).slice(0, 6);
-  }, [activePlacementId, filePreviewUrls, files, result]);
+      .map((output) => output.debug?.resizedAsset ?? output.download_url)
+      .slice(0, 6);
+  }, [activePlacementId, result]);
   const derivedPreviewMetadata = useMemo(
     () => {
       const base = derivePreviewMetadata(activePlacement, activeResizeOutput?.translated_text ?? copy, activeResizeOutput?.source_name, currentUserEmail);
@@ -1556,7 +1560,8 @@ export function AdaptDashboard() {
   const actionCredits = result ? editCredits : receiptLines.reduce((sum, line) => sum + line.credits, 0);
   const remainingAfterAction = credits - actionCredits;
   const canRun = files.length > 0 && (mode === "adapt" || selectedPlacementIds.length > 0) && (mode !== "adapt" || selectedLanguages.length > 0) && credits >= estimatedRunCredits;
-  const canApplyCurrentEdit = Boolean(result && activeOutput) && credits >= editCredits;
+  const editOutput = mode === "resize" ? activeResizeOutput : activeOutput;
+  const canApplyCurrentEdit = Boolean(result && editOutput) && credits >= editCredits;
   const previewDevice = activePlacement.device === "desktop" ? "desktop" : "mobile";
 
   useEffect(() => () => {
@@ -1725,8 +1730,8 @@ export function AdaptDashboard() {
         method: "POST",
         headers: { "content-type": "application/json", ...(sessionToken ? { authorization: `Bearer ${sessionToken}` } : {}) },
         body: JSON.stringify({
-          job_id: activeOutput?.job_id ?? result?.job_id,
-          filename: activeOutput?.filename,
+          job_id: editOutput?.job_id ?? result?.job_id,
+          filename: editOutput?.filename,
           mode,
           copy,
           x,
@@ -2147,7 +2152,7 @@ export function AdaptDashboard() {
 
         <section className="overflow-visible rounded-md border border-[#151515]/10 bg-white">
           <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#151515]/10 px-4 py-3">
-            <div><h2 className="font-semibold">{mode === "adapt" ? "Localize Result" : "Resize Result"}</h2><p className="text-xs text-[#666]">{mode === "adapt" ? "Localized creative preview without platform template chrome" : "Selected placement rendered inside platform UI with safe-zone masks"}</p></div>
+            <div><h2 className="font-semibold">{mode === "adapt" ? "Localize Result" : "Resize Result"}</h2><p className="text-xs text-[#666]">{mode === "adapt" ? "Localized creative preview without platform template chrome" : "Resized creative shown in its platform placement"}</p></div>
             {mode === "resize" && (
               <div className="flex flex-wrap items-center gap-2">
                 <div className="grid grid-cols-2 gap-1 rounded-md bg-[#f1eee6] p-1">
@@ -2196,9 +2201,9 @@ export function AdaptDashboard() {
             <>
               {resizeResultView === "asset" ? (
                 <ResizeAssetPreview output={activeResizeOutput} />
-              ) : mode === "resize" ? (
-                <div className="flex min-h-[720px] items-start justify-center overflow-x-auto overflow-y-visible bg-[#f3f0e8] px-4 py-10">
-                <Preview placement={activePlacement} mode={mode} device={previewDevice} copy={copy} x={0} y={0} opacity={opacity} scale={100} fit={fit} imageUrl={activeResizeOutput?.download_url} metadata={previewMetadata} previewTemplateId={activePreviewVariant.templateId} />
+              ) : activeResizeOutput ? (
+                <div className="bg-[#f3f0e8] py-6">
+                <Preview placement={activePlacement} mode={mode} device={previewDevice} copy={copy} x={0} y={0} opacity={opacity} scale={100} fit={fit} imageUrl={activeResizeOutput.download_url} metadata={previewMetadata} previewTemplateId={activePreviewVariant.templateId} output={activeResizeOutput} />
                 </div>
               ) : (
                 <div className="flex flex-col items-center gap-3 py-16 text-[#aaa]">
@@ -2218,7 +2223,7 @@ export function AdaptDashboard() {
                     ? `${output.source_name.replace(/\.[^.]+$/, "")} — ${output.placement_id ? placements.find((p) => p.id === output.placement_id)?.label ?? output.placement_id : "resized"} (${output.width}×${output.height})`
                     : `${output.source_name.replace(/\.[^.]+$/, "")}${output.language ? ` — ${output.language}` : ""}`;
                   return (
-                    <div key={output.filename} className={["flex items-center justify-between rounded-md border px-3 py-2", activeOutput?.filename === output.filename ? "border-[#0f766e] bg-[#e8f7f1]" : "border-[#151515]/10"].join(" ")}>
+                    <div key={output.filename} className={["flex items-center justify-between rounded-md border px-3 py-2", editOutput?.filename === output.filename ? "border-[#0f766e] bg-[#e8f7f1]" : "border-[#151515]/10"].join(" ")}>
                       <button type="button" onClick={() => selectOutput(index)} className="min-w-0 flex-1 text-left">
                         <span className="block truncate font-semibold text-[13px]">{friendlyName}</span>
                         <span className="text-[11px] text-[#666]">{output.width}×{output.height} px</span>

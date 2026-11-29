@@ -394,30 +394,6 @@ def _openai_vision_json(
     return parsed
 
 
-def _gemini_vision_json(system_prompt: str, payload: dict[str, Any], images: list[Image.Image]) -> dict[str, Any]:
-    api_key = (os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY") or "").strip()
-    if not api_key:
-        raise LocalizeError("No Gemini API key configured.")
-    import requests  # type: ignore
-
-    model = os.getenv("ADAPTIFAI_LOCALIZE_GEMINI_MODEL", os.getenv("VERTEX_GEMINI_MODEL", "gemini-3.6-flash"))
-    parts: list[dict[str, Any]] = [{"text": system_prompt + "\n\n" + json.dumps(payload, ensure_ascii=False)}]
-    for image in images:
-        data_url = _image_data_url(image)
-        parts.append({"inline_data": {"mime_type": "image/png", "data": data_url.split(",", 1)[1]}})
-    response = requests.post(
-        f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
-        params={"key": api_key},
-        json={"contents": [{"role": "user", "parts": parts}], "generationConfig": {"responseMimeType": "application/json", "temperature": 0}},
-        timeout=float(os.getenv("ADAPTIFAI_LOCALIZE_VISION_TIMEOUT", "90")),
-    )
-    response.raise_for_status()
-    text = response.json()["candidates"][0]["content"]["parts"][0]["text"]
-    parsed = json.loads(text)
-    parsed["_model"] = model
-    return parsed
-
-
 VisionCaller = Callable[[str, dict[str, Any], list[Image.Image]], dict[str, Any]]
 
 
@@ -435,10 +411,8 @@ def analyze_copy(
     else:
         if os.getenv("OPENAI_API_KEY", "").strip():
             callers.append(("openai", _openai_vision_json))
-        if (os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY") or "").strip():
-            callers.append(("gemini", _gemini_vision_json))
     if not callers:
-        raise LocalizeError("Localization needs OPENAI_API_KEY (or GEMINI_API_KEY) for the vision copy analysis.")
+        raise LocalizeError("Localization needs OPENAI_API_KEY for the vision copy analysis.")
     errors: list[str] = []
     for name, caller in callers:
         for attempt in range(2):
