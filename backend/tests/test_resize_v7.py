@@ -2,6 +2,7 @@ import os
 import sys
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
@@ -181,6 +182,37 @@ class ResizeV7Tests(unittest.TestCase):
         np.testing.assert_array_equal(result[10:50, 4:16], source)
         self.assertLess(result[0, 8, 0], source[0, 0, 0])
         self.assertGreater(result[-1, 8, 0], source[-1, 0, 0])
+
+    def test_dense_copy_does_not_move_the_photo_panel_boundary(self):
+        source = Image.open(self.path).convert("RGB")
+        # A wide headline and button interrupt most scanlines in the panel.
+        draw = ImageDraw.Draw(source)
+        draw.rectangle((35, 720, 565, 790), fill=DARK)
+        panel = r7.detect_panel(source)
+        self.assertEqual(panel.side, "bottom")
+        self.assertEqual(panel.box[1], 700)
+        self.assertEqual(self.model.original_scene.tobytes(), source.crop(self.model.scene_box).tobytes())
+
+    def test_resize_uses_the_original_headline_artwork(self):
+        headline = next(layer for layer in self.model.texts if layer.role == "headline")
+        rendered = r7.render_layer(headline, 1.0, self.model.size[0])
+        self.assertEqual(rendered.tobytes(), headline.panel_art.tobytes())
+        self.assertLess(np.asarray(rendered)[..., :3].min(), 60)
+
+    def test_wide_photo_stays_intact_in_banner(self):
+        photo = self.model.original_scene.crop((0, 0, 600, 270))
+        model = replace(self.model, original_scene=photo)
+        banner, meta = r7.compose(model, 728, 90)
+        self.assertEqual(meta["scene"], "original-photo-strip")
+        expected = photo.resize((200, 90), Image.Resampling.LANCZOS)
+        self.assertEqual(banner.crop((0, 0, 200, 90)).convert("RGB").tobytes(), expected.tobytes())
+
+    def test_offer_condition_survives_banner_and_large_story_keeps_secondary_copy(self):
+        layers = [replace(layer, priority=1) if layer.role == "subheadline" else layer for layer in self.model.texts]
+        _, banner = r7.compose(replace(self.model, texts=layers), 728, 90)
+        self.assertIn("sub", banner["elements"])
+        _, story = r7.compose(self.model, 1080, 1920, content_box=(0, 308, 1080, 1459))
+        self.assertEqual(story["elements"], ["head", "sub", "cta", "fine"])
 
     def test_leaderboard_retains_only_primary_copy(self):
         image, meta = r7.compose(self.model, 728, 90)
