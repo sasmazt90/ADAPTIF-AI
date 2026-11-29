@@ -90,19 +90,16 @@ class LocalizationRoutingTests(unittest.TestCase):
 
 
 class ResizeRoutingTests(unittest.TestCase):
-    def test_auto_analysis_uses_terra_after_vertex_failure(self):
+    def test_auto_analysis_uses_openai_with_legacy_provider_credentials(self):
         source = Image.new("RGB", (1200, 800), "white")
         expected = visual_analysis()
         with (
-            patch.dict(os.environ, {"ADAPTIFAI_SMART_REFRAME_ANALYSIS_PROVIDER": "auto"}, clear=False),
-            patch("app.main.build_gemini_smart_reframe_analysis", return_value=None),
+            patch.dict(os.environ, {"ADAPTIFAI_SMART_REFRAME_ANALYSIS_PROVIDER": "auto", "GEMINI_API_KEY": "unused"}, clear=False),
             patch("app.main.build_openai_smart_reframe_analysis", return_value=expected),
-            patch("app.main.build_openrouter_smart_reframe_analysis") as openrouter,
         ):
             result = build_smart_reframe_analysis(source)
 
         self.assertIs(result, expected)
-        openrouter.assert_not_called()
 
     def test_aspect_family_master_is_generated_once_per_family(self):
         source = Image.new("RGB", (1200, 800), "white")

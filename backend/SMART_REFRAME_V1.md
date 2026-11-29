@@ -8,7 +8,7 @@ blind cropping. The first supported target families are:
 - Narrow banners: `728x90`, `320x50`
 - Large rectangles and skyscrapers: `300x250`, `300x600`, `160x600`
 
-The analysis provider can be OpenAI or Gemini. It must return JSON matching the
+The OpenAI analysis provider must return JSON matching the
 `VisualAnalysis` models in `app/smart_reframe.py`.
 
 ## Visual Analysis JSON

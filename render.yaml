@@ -40,10 +40,6 @@ services:
         value: adaptif-ai-1780483603776
       - key: VERTEX_AI_LOCATION
         value: us-central1
-      - key: VERTEX_GEMINI_MODEL
-        value: gemini-3.6-flash
-      - key: VERTEX_GEMINI_TIMEOUT
-        value: "120"
       - key: VERTEX_IMAGEN_EDIT_MODEL
         value: imagen-3.0-capability-001
       - key: VERTEX_IMAGEN_MODEL
@@ -59,7 +55,7 @@ services:
       - key: ADAPTIFAI_ENABLE_RESIZE_ASPECT_FAMILY_OUTPAINT
         value: "1"
       - key: ADAPTIFAI_SMART_REFRAME_ANALYSIS_PROVIDER
-        value: auto
+        value: openai
       - key: ADAPTIFAI_SMART_REFRAME_ANALYSIS_MODEL
         value: gpt-5.6-terra
       - key: ADAPTIFAI_SMART_REFRAME_ANALYSIS_MAX_SIDE

@@ -4234,11 +4234,7 @@ def _request_ai_creative_director_plan(
 ) -> dict[str, Any] | None:
     if os.getenv("ADAPTIFAI_RESIZE_AI_LAYOUT_PLANNER", "1").strip().lower() not in {"1", "true", "yes", "on"}:
         return None
-    planner_provider = os.getenv("ADAPTIFAI_RESIZE_AI_LAYOUT_PROVIDER", "auto").strip().lower()
-    openrouter_key = os.getenv("OPENROUTER_API_KEY", "").strip()
-    openai_key = os.getenv("OPENAI_API_KEY", "").strip()
-    use_openrouter = planner_provider == "openrouter" or (planner_provider == "auto" and openrouter_key)
-    api_key = openrouter_key if use_openrouter else openai_key
+    api_key = os.getenv("OPENAI_API_KEY", "").strip()
     if not api_key:
         return None
     try:
@@ -4261,27 +4257,8 @@ def _request_ai_creative_director_plan(
                 "If this is a correction attempt, fix only the reported validation errors and keep all boxes normalized JSON.",
             ],
         }
-        client_kwargs: dict[str, Any] = {
-            "api_key": api_key,
-            "timeout": float(os.getenv("ADAPTIFAI_RESIZE_AI_LAYOUT_TIMEOUT", "8")),
-        }
-        if use_openrouter:
-            client_kwargs["base_url"] = os.getenv("OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1").rstrip("/")
-            client_kwargs["default_headers"] = {
-                key: value
-                for key, value in {
-                    "HTTP-Referer": os.getenv("OPENROUTER_SITE_URL", "https://adaptifai.sasmaz.digital"),
-                    "X-Title": os.getenv("OPENROUTER_APP_TITLE", "AdaptifAI"),
-                }.items()
-                if value
-            }
-        client = OpenAI(**client_kwargs)
-        model = (
-            os.getenv("ADAPTIFAI_OPENROUTER_RESIZE_LAYOUT_MODEL")
-            or os.getenv("ADAPTIFAI_OPENROUTER_MODEL")
-            or os.getenv("OPENROUTER_MODEL")
-            or "google/gemini-2.5-flash"
-        ).strip() if use_openrouter else os.getenv("ADAPTIFAI_RESIZE_AI_LAYOUT_MODEL", "gpt-5.6-luna")
+        client = OpenAI(api_key=api_key, timeout=float(os.getenv("ADAPTIFAI_RESIZE_AI_LAYOUT_TIMEOUT", "8")))
+        model = os.getenv("ADAPTIFAI_RESIZE_AI_LAYOUT_MODEL", "gpt-5.6-luna")
         request: dict[str, Any] = {
             "model": model,
             "messages": [
@@ -4318,7 +4295,7 @@ def _request_ai_creative_director_plan(
         if not isinstance(boxes, dict):
             return None
         plan = {
-            "source": "ai-creative-director-openrouter" if use_openrouter else "ai-creative-director-openai",
+            "source": "ai-creative-director-openai",
             "pattern": str(raw.get("pattern") or "ai-flex"),
             "visualFitMode": str(raw.get("visualFitMode") or "contain").lower(),
             "visualAnchor": tuple(raw.get("visualAnchor") or (0.5, 1.0)),

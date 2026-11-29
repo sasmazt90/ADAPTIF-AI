@@ -2805,48 +2805,6 @@ def parse_structured_localize_blocks(raw_items: Any, source_image: Image.Image) 
     return sorted(blocks, key=lambda block: (block.bbox[1], block.bbox[0]))
 
 
-def extract_marketing_blocks_with_gemini_vision(image_path: Path) -> list[TextBlock]:
-    if not vertex_available():
-        return []
-    try:
-        source_image = Image.open(image_path).convert("RGB")
-        prompt = {
-            "task": "Analyze this paid-media creative for localization. Return compact JSON only with key blocks.",
-            "schema": {
-                "blocks": [
-                    {
-                        "text": "exact visible text, preserving intended line breaks",
-                        "translate": "boolean; true only for overlay marketing copy outside product packaging",
-                        "surface": "overlay | packaging | product",
-                        "role": "headline | subhead | benefit | cta | disclaimer | product_label",
-                        "x": "left percent 0-100",
-                        "y": "top percent 0-100",
-                        "w": "width percent 0-100",
-                        "h": "height percent 0-100",
-                        "align": "left | center",
-                        "font_weight": "regular | bold",
-                    }
-                ]
-            },
-            "rules": [
-                "Do not merge unrelated text regions into one block.",
-                "Group only visual marketing copy that belongs to the same semantic message and is placed together.",
-                "Never mark product packaging, bottle labels, brand logos, SKU text, ml/oz text, SPF/50+/UVA labels, URLs, QR references, legal microcopy, or product names as translate=true.",
-                "For catalog/routine creatives, keep each step headline/claim as its own overlay block; do not sweep the product area into a huge block.",
-                "Coordinates must tightly cover only the visible text block.",
-            ],
-        }
-        parsed = generate_vertex_gemini_json(
-            prompt,
-            source_image,
-            timeout=int(os.getenv("VERTEX_GEMINI_TIMEOUT", "45")),
-        )
-        return parse_structured_localize_blocks(parsed.get("blocks", []), source_image)
-    except Exception as exc:
-        print(f"[vertex] Gemini visual analysis failed: {exc}", flush=True)
-        return []
-
-
 def extract_marketing_blocks_with_openai_vision(image_path: Path) -> list[TextBlock]:
     if not os.getenv("OPENAI_API_KEY"):
         return []
@@ -3007,7 +2965,7 @@ def build_localize_blocks(image_path: Path, source_image: Image.Image) -> list[T
     foreground_bbox = detect_foreground_bbox(source_image)
     raw_ocr_blocks = run_trocr_ocr_on_image(image_path)
     raw_line_blocks = explode_ocr_blocks_to_lines(raw_ocr_blocks, source_image.size)
-    vision_block_blocks = extract_marketing_blocks_with_gemini_vision(image_path) or extract_marketing_blocks_with_openai_vision(image_path)
+    vision_block_blocks = extract_marketing_blocks_with_openai_vision(image_path)
     if vision_block_blocks:
         stable_blocks = stabilize_vision_blocks_with_ocr(vision_block_blocks, raw_line_blocks, source_image.size, foreground_bbox)
         stable_blocks = merge_centered_stacks(stable_blocks, source_image.size)
@@ -3106,13 +3064,6 @@ def normalize_translation_list(values: Any, source_texts: list[str]) -> list[str
     return translated[: len(source_texts)]
 
 
-def google_gemini_api_key() -> str:
-    return (
-        os.getenv("GEMINI_API_KEY", "").strip()
-        or os.getenv("GOOGLE_API_KEY", "").strip()
-    )
-
-
 def google_service_account_info() -> dict[str, Any] | None:
     raw_json = (
         os.getenv("GOOGLE_SERVICE_ACCOUNT_JSON", "").strip()
@@ -3162,10 +3113,6 @@ def vertex_imagen_model() -> str:
 
 def vertex_imagen_edit_model() -> str:
     return os.getenv("VERTEX_IMAGEN_EDIT_MODEL", os.getenv("ADAPTIFAI_VERTEX_IMAGEN_EDIT_MODEL", "imagen-3.0-capability-001")).strip() or "imagen-3.0-capability-001"
-
-
-def vertex_gemini_model() -> str:
-    return os.getenv("VERTEX_GEMINI_MODEL", os.getenv("ADAPTIFAI_VERTEX_GEMINI_MODEL", "gemini-3.6-flash")).strip() or "gemini-3.6-flash"
 
 
 def vertex_available() -> bool:
@@ -3258,48 +3205,6 @@ def image_to_base64_png(image: Image.Image) -> str:
     return base64.b64encode(buffer.getvalue()).decode("ascii")
 
 
-def generate_vertex_gemini_json(prompt: dict[str, Any], image: Image.Image | None = None, *, timeout: int = 45) -> dict[str, Any]:
-    if not vertex_available():
-        return {}
-    project_id = vertex_project_id()
-    location = vertex_location()
-    model = vertex_gemini_model()
-    endpoint = (
-        f"https://{location}-aiplatform.googleapis.com/v1/projects/{project_id}/"
-        f"locations/{location}/publishers/google/models/{model}:generateContent"
-    )
-    parts: list[dict[str, Any]] = [{"text": json.dumps(prompt, ensure_ascii=False)}]
-    if image is not None:
-        parts.append(
-            {
-                "inlineData": {
-                    "mimeType": "image/png",
-                    "data": image_to_base64_png(image.convert("RGB")),
-                }
-            }
-        )
-    response = vertex_authorized_session().post(
-        endpoint,
-        json={
-            "contents": [{"role": "user", "parts": parts}],
-            "generationConfig": {
-                "temperature": 0.0,
-                "responseMimeType": "application/json",
-            },
-        },
-        timeout=timeout,
-    )
-    try:
-        response.raise_for_status()
-    except requests.HTTPError as exc:
-        raise RuntimeError(f"Vertex Gemini failed with HTTP {response.status_code}: {response.text[:1200]}") from exc
-    payload = response.json()
-    candidates = payload.get("candidates", []) if isinstance(payload, dict) else []
-    parts = candidates[0].get("content", {}).get("parts", []) if candidates else []
-    content = "".join(str(part.get("text", "")) for part in parts if isinstance(part, dict))
-    return extract_json_object(content)
-
-
 def extract_json_object(text: str) -> dict[str, Any]:
     stripped = text.strip()
     if not stripped:
@@ -3368,58 +3273,13 @@ SHORT_LABEL_TRANSLATIONS: dict[str, dict[str, str]] = {
 }
 
 
-def translate_with_gemini(blocks: list[TextBlock], languages: list[str]) -> dict[str, list[str]]:
-    source = [block.text for block in blocks if block.translate]
-    if not source:
-        return {language: [] for language in languages}
-
-    api_key = google_gemini_api_key()
-    if not api_key:
-        return {language: source for language in languages}
-
-    model = os.getenv("GEMINI_TRANSLATION_MODEL", os.getenv("ADAPTIFAI_GEMINI_TRANSLATION_MODEL", "gemini-3.6-flash")).strip() or "gemini-3.6-flash"
-    prompt = {
-        "task": "Translate every source string into the requested target language as faithful marketing localization. Treat stacked words as one semantic copy block before translating. Preserve meaning, protected brand/product tokens, metric tokens, [BOLD] tags, style intent by semantic word/phrase meaning, and source line rhythm where natural. Return compact JSON only. Each key must be a requested language code and each value must be an array aligned to the input order.",
-        "target_languages": {language: LANGUAGE_NAMES.get(language.upper(), language) for language in languages},
-        "strings": source,
-    }
-    try:
-        response = requests.post(
-            f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
-            params={"key": api_key},
-            headers={"Content-Type": "application/json"},
-            json={
-                "contents": [{"role": "user", "parts": [{"text": json.dumps(prompt, ensure_ascii=False)}]}],
-                "generationConfig": {"temperature": 0.2, "responseMimeType": "application/json"},
-            },
-            timeout=45,
-        )
-        response.raise_for_status()
-        payload = response.json()
-        candidates = payload.get("candidates", []) if isinstance(payload, dict) else []
-        parts = candidates[0].get("content", {}).get("parts", []) if candidates else []
-        content = "".join(str(part.get("text", "")) for part in parts if isinstance(part, dict))
-        parsed = extract_json_object(content)
-        translations = {language: normalize_translation_list(parsed.get(language), source) for language in languages}
-        for language in languages:
-            language_code = language.upper()
-            for index, source_text in enumerate(source):
-                mapped = SHORT_LABEL_TRANSLATIONS.get(normalize_ocr_text(source_text), {}).get(language_code)
-                if mapped:
-                    translations[language][index] = mapped
-        return translations
-    except Exception as exc:
-        print(f"[translation] Gemini fallback failed: {exc}", flush=True)
-        return {language: source for language in languages}
-
-
 def translate_with_gpt4o(blocks: list[TextBlock], languages: list[str]) -> dict[str, list[str]]:
     source = [block.text for block in blocks if block.translate]
     if not source:
         return {language: [] for language in languages}
 
     if not os.getenv("OPENAI_API_KEY"):
-        return translate_with_gemini(blocks, languages)
+        raise RuntimeError("Translation requires OPENAI_API_KEY.")
 
     prompt = {
         "task": "Translate every source string into the requested target language as faithful marketing localization, not free transcreation. Treat each source string as one semantic copy block even when words are stacked on separate visual lines; first understand the full sentence/claim, then produce one coherent localized block. Preserve the exact meaning, claim scope, and emphasis. Do not add product names, SKU names, model names, brand names, or new claims that are not present in the source string. Only keep protected brand/product tokens unchanged when they are already present in that source string. Preserve [BOLD]...[/BOLD] tags exactly around the semantically emphasized phrase, even if that phrase moves to a different position in the target language. Preserve style intent by word/phrase meaning, not by absolute source position. Preserve the source line rhythm and line count when it can be done naturally; if the target language needs more characters, keep the same number of lines as much as possible by balancing words across those lines. Return one translated string per source string in the same order. Keep existing brand names, product names, packaging labels, URLs, QR references, Android TV, iPad Pro, H2O, Ask.NAOS.com, Dr.Scholl's and Scholl unchanged unless grammar absolutely requires surrounding words to change. Keep metric tokens exactly unchanged when they appear, including patterns like 24h, 48H, 84%, 88%, 2.4G+5G and Dual-Band. Translate surrounding claim language naturally but faithfully.",
@@ -12441,162 +12301,6 @@ def build_openai_smart_reframe_analysis(source: Image.Image, target_language: st
     return None
 
 
-def build_openrouter_smart_reframe_analysis(source: Image.Image, target_language: str = "EN") -> VisualAnalysis | None:
-    api_key = os.getenv("OPENROUTER_API_KEY", "").strip()
-    if not api_key:
-        return None
-
-    provider = os.getenv("ADAPTIFAI_SMART_REFRAME_ANALYSIS_PROVIDER", "auto").strip().lower()
-    if provider in {"heuristic", "local", "off", "disabled", "openai", "gemini", "google"}:
-        return None
-
-    last_error = ""
-    for attempt in range(2):
-        try:
-            _probe, encoded = _prepare_smart_reframe_probe(source)
-            base_url = os.getenv("OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1").rstrip("/")
-            model = (
-                os.getenv("ADAPTIFAI_OPENROUTER_SMART_REFRAME_MODEL")
-                or os.getenv("ADAPTIFAI_OPENROUTER_MODEL")
-                or os.getenv("OPENROUTER_MODEL")
-                or "google/gemini-2.5-flash"
-            ).strip()
-            headers = {
-                "HTTP-Referer": os.getenv("OPENROUTER_SITE_URL", "https://adaptifai.sasmaz.digital"),
-                "X-Title": os.getenv("OPENROUTER_APP_TITLE", "AdaptifAI"),
-            }
-            client = OpenAI(
-                api_key=api_key,
-                base_url=base_url,
-                timeout=float(os.getenv("ADAPTIFAI_SMART_REFRAME_ANALYSIS_TIMEOUT", "12")),
-                default_headers={key: value for key, value in headers.items() if value},
-            )
-            feedback = (
-                "\nPREVIOUS JSON FAILED BACKEND VALIDATION. Fix exactly this issue before returning JSON: "
-                f"{last_error}\n"
-            ) if attempt and last_error else ""
-            response = client.chat.completions.create(
-                model=model,
-                temperature=0,
-                messages=[
-                    {
-                        "role": "system",
-                        "content": _smart_reframe_analysis_prompt(target_language),
-                    },
-                    {
-                        "role": "user",
-                        "content": [
-                            {
-                                "type": "text",
-                                "text": (
-                                    f"Original source image size is {source.width}x{source.height}. "
-                                    "Analyze product/person/logo/text/background layers for resizing. "
-                                    "Return strict JSON only with complete, non-fragment visual subject boxes."
-                                    f"{feedback}"
-                                ),
-                            },
-                            {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{encoded}"}},
-                        ],
-                    },
-                ],
-                response_format={"type": "json_object"},
-            )
-            payload = json.loads(response.choices[0].message.content or "{}")
-            analysis = parse_visual_analysis_payload(payload)
-            return _finalize_smart_reframe_analysis(analysis, source, "openrouter")
-        except Exception as exc:
-            last_error = str(exc)[:320]
-            if attempt == 0:
-                print(f"[smart_reframe_analysis] openrouter validation failed, retrying once: {last_error}", flush=True)
-                continue
-            print(f"[smart_reframe_analysis] openrouter analysis failed after retry: {last_error}", flush=True)
-            return None
-    return None
-
-
-def build_gemini_smart_reframe_analysis(source: Image.Image, target_language: str = "EN") -> VisualAnalysis | None:
-    provider = os.getenv("ADAPTIFAI_SMART_REFRAME_ANALYSIS_PROVIDER", "auto").strip().lower()
-    if provider in {"heuristic", "local", "off", "disabled", "openai"}:
-        return None
-
-    last_error = ""
-    if vertex_available():
-        for attempt in range(2):
-            try:
-                feedback = (
-                    "PREVIOUS JSON FAILED BACKEND VALIDATION. Fix exactly this issue: " + last_error
-                    if attempt and last_error
-                    else ""
-                )
-                payload = generate_vertex_gemini_json(
-                    {
-                        "task": "Analyze product, person, logo, text, background and decorative layers for deterministic ad resizing.",
-                        "original_size": {"width": source.width, "height": source.height},
-                        "target_language": target_language,
-                        "schema_and_rules": _smart_reframe_analysis_prompt(target_language),
-                        "validation_feedback": feedback,
-                    },
-                    source,
-                    timeout=int(os.getenv("ADAPTIFAI_SMART_REFRAME_ANALYSIS_TIMEOUT", "35")),
-                )
-                analysis = parse_visual_analysis_payload(payload)
-                return _finalize_smart_reframe_analysis(analysis, source, "vertex-gemini")
-            except Exception as exc:
-                last_error = str(exc)[:320]
-                if attempt == 0:
-                    print(f"[smart_reframe_analysis] Vertex Gemini validation failed, retrying once: {last_error}", flush=True)
-        print(f"[smart_reframe_analysis] Vertex Gemini analysis failed after retry: {last_error}", flush=True)
-
-    api_key = google_gemini_api_key()
-    if not api_key:
-        return None
-
-    last_error = ""
-    for attempt in range(2):
-        try:
-            _probe, encoded = _prepare_smart_reframe_probe(source)
-            model = os.getenv("GEMINI_VISUAL_ANALYSIS_MODEL", os.getenv("ADAPTIFAI_GEMINI_VISUAL_ANALYSIS_MODEL", "gemini-3.6-flash")).strip() or "gemini-3.6-flash"
-            feedback = (
-                "\nPREVIOUS JSON FAILED BACKEND VALIDATION. Fix exactly this issue before returning JSON: "
-                f"{last_error}\n"
-            ) if attempt and last_error else ""
-            prompt = _smart_reframe_analysis_prompt(target_language) + " Return strict JSON only with complete, non-fragment visual subject boxes." + feedback
-            response = requests.post(
-                f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
-                params={"key": api_key},
-                headers={"Content-Type": "application/json"},
-                json={
-                    "contents": [
-                        {
-                            "role": "user",
-                            "parts": [
-                                {"text": f"Original source image size is {source.width}x{source.height}. Analyze product/person/logo/text/background layers for resizing.\n\n{prompt}"},
-                                {"inline_data": {"mime_type": "image/png", "data": encoded}},
-                            ],
-                        }
-                    ],
-                    "generationConfig": {"temperature": 0, "responseMimeType": "application/json"},
-                },
-                timeout=int(os.getenv("ADAPTIFAI_SMART_REFRAME_ANALYSIS_TIMEOUT", "12")),
-            )
-            response.raise_for_status()
-            payload = response.json()
-            candidates = payload.get("candidates", []) if isinstance(payload, dict) else []
-            parts = candidates[0].get("content", {}).get("parts", []) if candidates else []
-            content = "".join(str(part.get("text", "")) for part in parts if isinstance(part, dict))
-            parsed = extract_json_object(content)
-            analysis = parse_visual_analysis_payload(parsed)
-            return _finalize_smart_reframe_analysis(analysis, source, "gemini")
-        except Exception as exc:
-            last_error = str(exc)[:320]
-            if attempt == 0:
-                print(f"[smart_reframe_analysis] gemini validation failed, retrying once: {last_error}", flush=True)
-                continue
-            print(f"[smart_reframe_analysis] gemini analysis failed after retry: {last_error}", flush=True)
-            return None
-    return None
-
-
 def build_heuristic_smart_reframe_analysis(source: Image.Image, focus_bbox: tuple[int, int, int, int] | None = None, fallback_reason: str = "") -> VisualAnalysis:
     text_layers: list[TextLayer] = []
     detector_blocks: list[TextBlock] = []
@@ -12690,25 +12394,13 @@ def build_heuristic_smart_reframe_analysis(source: Image.Image, focus_bbox: tupl
 
 def build_smart_reframe_analysis(source: Image.Image, focus_bbox: tuple[int, int, int, int] | None = None, target_language: str = "EN") -> VisualAnalysis:
     provider = os.getenv("ADAPTIFAI_SMART_REFRAME_ANALYSIS_PROVIDER", "auto").strip().lower()
-    if provider in {"auto", "gemini", "google", "vertex"}:
-        analysis = build_gemini_smart_reframe_analysis(source, target_language)
-        if analysis is not None:
-            return analysis
-        if provider in {"gemini", "google", "vertex"}:
-            provider = "auto"
-    if provider in {"auto", "openai"}:
-        analysis = build_openai_smart_reframe_analysis(source, target_language)
-        if analysis is not None:
-            return analysis
-        if provider == "openai":
-            return build_heuristic_smart_reframe_analysis(source, focus_bbox, "openai_analysis_failed_fallback")
-    if provider in {"auto", "openrouter"}:
-        analysis = build_openrouter_smart_reframe_analysis(source, target_language)
-        if analysis is not None:
-            return analysis
-        if provider == "openrouter":
-            return build_heuristic_smart_reframe_analysis(source, focus_bbox, "openrouter_analysis_failed_fallback")
-    return build_heuristic_smart_reframe_analysis(source, focus_bbox)
+    if provider in {"heuristic", "local", "off", "disabled"}:
+        return build_heuristic_smart_reframe_analysis(source, focus_bbox)
+    analysis = build_openai_smart_reframe_analysis(source, target_language)
+    if analysis is not None:
+        return analysis
+    return build_heuristic_smart_reframe_analysis(source, focus_bbox, "openai_analysis_failed_fallback")
+
 
 
 def render_hybrid_banner_relayout(source: Image.Image, width: int, height: int, analysis: VisualAnalysis) -> Image.Image:
@@ -14756,6 +14448,10 @@ def render_resize_image(source: Image.Image, width: int, height: int, fit: str =
     return background.crop((0, 0, width, height)) if fit == "cover" else background
 
 
+def placement_overlay_zones(placement_id: str) -> list[dict[str, Any]]:
+    return SHARED_PREVIEW_PLACEMENT_MAP.get(canonical_placement_id(placement_id), {}).get("safeArea", {}).get("zones", [])
+
+
 def safe_zone_warnings_for(placement_id: str) -> list[str]:
     placement_id = canonical_placement_id(placement_id)
     return list(SHARED_PREVIEW_PLACEMENT_MAP.get(placement_id, {}).get("safeArea", {}).get("warnings", []))
@@ -14880,6 +14576,10 @@ def render_native_placement_preview(
     asset_width, asset_height = PLACEMENT_DIMENSIONS.get(placement_id, PLACEMENT_DIMENSIONS["custom-display"])
     if placement_id.startswith("gdn-"):
         canvas_width, canvas_height = asset_width + 24, asset_height + 24
+    elif shell == "story_image":
+        canvas_width, canvas_height = 380, 68 + round(304 * asset.height / asset.width)
+    elif shell in {"google_responsive_landscape", "google_responsive_square"}:
+        canvas_width, canvas_height = 900, 600
     elif placement_id == "facebook-right-column":
         canvas_width, canvas_height = 440, 560
     elif placement_id in {"linkedin-single-wide", "linkedin-sponsored", "youtube-instream", "custom-display"}:
@@ -14955,16 +14655,15 @@ def render_native_placement_preview(
             start_x += width + gap
         ui_elements_rendered.append("carousel_dots")
 
-    def paste_asset(box: tuple[int, int, int, int], fit: str = "contain") -> None:
+    def paste_asset(box: tuple[int, int, int, int]) -> None:
         target_w = max(1, box[2] - box[0])
         target_h = max(1, box[3] - box[1])
         if carousel_supported and creative_mode == "carousel" and carousel_assets_provided and resolved_carousel_assets:
             current_asset = resolved_carousel_assets[carousel_active_index]
-            prepared = render_resize_image(current_asset, target_w, target_h, fit=fit)
+            prepared = render_resize_image(current_asset, target_w, target_h, fit="contain")
             canvas.paste(prepared, (box[0], box[1]))
             if len(resolved_carousel_assets) > 1:
                 next_index = (carousel_active_index + 1) % len(resolved_carousel_assets)
-                next_asset = render_resize_image(resolved_carousel_assets[next_index], max(1, int(target_w * 0.38)), target_h, fit=fit)
                 peek_box = (
                     max(box[0] + int(target_w * 0.74), box[0] + 12),
                     box[1] + max(8, target_h // 18),
@@ -14973,7 +14672,7 @@ def render_native_placement_preview(
                 )
                 peek_width = max(1, peek_box[2] - peek_box[0])
                 peek_height = max(1, peek_box[3] - peek_box[1])
-                next_asset = next_asset.resize((peek_width, peek_height), Image.Resampling.LANCZOS)
+                next_asset = render_resize_image(resolved_carousel_assets[next_index], peek_width, peek_height, fit="contain")
                 overlay = Image.new("RGBA", (peek_width, peek_height), (255, 255, 255, 0))
                 overlay.paste(next_asset.convert("RGBA"), (0, 0))
                 ImageDraw.Draw(overlay).rounded_rectangle((0, 0, peek_width - 1, peek_height - 1), radius=max(12, peek_width // 12), outline=(255, 255, 255, 180), width=2)
@@ -14988,7 +14687,7 @@ def render_native_placement_preview(
                 ui_elements_rendered.extend(["carousel_arrows", "carousel_peek"])
             draw_carousel_indicators(box, len(resolved_carousel_assets), carousel_active_index)
         else:
-            prepared = render_resize_image(asset, target_w, target_h, fit=fit)
+            prepared = render_resize_image(asset, target_w, target_h, fit="contain")
             canvas.paste(prepared, (box[0], box[1]))
         boxes["asset"] = [box[0], box[1], box[2], box[3]]
 
@@ -15029,7 +14728,7 @@ def render_native_placement_preview(
         draw.text((header[0] + 48, header[1] + 24), metadata["sponsorLabel"], fill=gray, font=get_font(12))
         draw.text((header[2] - 10, header[1] + 8), "...", fill=gray, font=get_font(16, bold=True), anchor="ra")
         asset_box = (card[0] + 12, header[3] + 8, card[2] - 12, card[1] + 560)
-        paste_asset(asset_box, fit="contain")
+        paste_asset(asset_box)
         actions_y = asset_box[3] + 10
         draw.text((card[0] + 18, actions_y), "Like   Comment   Share", fill=gray, font=get_font(12, bold=True))
         draw.text((card[0] + 18, actions_y + 28), "1,234 likes", fill=black, font=get_font(12, bold=True))
@@ -15043,7 +14742,7 @@ def render_native_placement_preview(
         card = (24, 108, canvas_width - 24, canvas_height - 28)
         draw.rounded_rectangle(card, radius=24, fill=white, outline="#d9dee8")
         asset_box = (card[0] + 14, card[1] + 14, card[2] - 14, card[1] + 390)
-        paste_asset(asset_box, fit="contain")
+        paste_asset(asset_box)
         draw.text((card[0] + 18, asset_box[3] + 16), metadata["price"], fill=black, font=get_font(21, bold=True))
         draw_text_block(card[0] + 18, asset_box[3] + 52, metadata["headline"], 15, black, card[2] - card[0] - 150, bold=True, max_lines=2)
         draw_text_block(card[0] + 18, asset_box[3] + 94, metadata["description"], 12, gray, card[2] - card[0] - 36, max_lines=2)
@@ -15056,7 +14755,7 @@ def render_native_placement_preview(
         draw.rounded_rectangle((24, 18, canvas_width - 24, canvas_height - 18), radius=16, fill=white, outline="#d7dce5")
         draw.text((40, 32), "Sponsored", fill=gray, font=get_font(11, bold=True))
         asset_box = (40, 58, canvas_width - 40, 250)
-        paste_asset(asset_box, fit="contain")
+        paste_asset(asset_box)
         draw_text_block(40, asset_box[3] + 14, metadata["headline"], 15, black, canvas_width - 92, bold=True, max_lines=2)
         draw_text_block(40, asset_box[3] + 54, metadata["description"], 11, gray, canvas_width - 92, max_lines=3)
         draw.rounded_rectangle((40, canvas_height - 62, 164, canvas_height - 26), radius=8, fill=blue)
@@ -15070,7 +14769,7 @@ def render_native_placement_preview(
         draw.text((header[0] + 42, header[1] + 20), metadata["sponsorLabel"], fill=gray, font=get_font(10))
         draw.text((header[2] - 8, header[1] + 4), "...", fill=gray, font=get_font(16, bold=True), anchor="ra")
         asset_box = (inner[0], header[3] + 4, inner[2], header[3] + 4 + (inner[2] - inner[0]))
-        paste_asset(asset_box, fit="cover")
+        paste_asset(asset_box)
         draw.text((inner[0] + 12, asset_box[3] + 14), "Like   Comment   Share", fill=black, font=get_font(11, bold=True))
         draw.text((inner[2] - 12, asset_box[3] + 14), "Save", fill=black, font=get_font(11, bold=True), anchor="ra")
         draw.text((inner[0] + 12, asset_box[3] + 36), metadata.get("likesLabel", "1,234 likes"), fill=black, font=get_font(11, bold=True))
@@ -15078,9 +14777,12 @@ def render_native_placement_preview(
         draw_text_block(inner[0] + 12, asset_box[3] + 84, metadata["description"], 11, gray, inner[2] - inner[0] - 24, max_lines=2)
         draw.text((inner[0] + 12, inner[3] - 26), "View all 12 comments", fill=gray, font=get_font(10))
         ui_elements_rendered.extend(["device_frame", "profile_image", "account_name", "sponsored_label", "feed_asset", "social_actions", "caption", "bottom_navigation"])
-    elif shell == "instagram_story":
-        inner = draw_phone_shell()
-        paste_asset(inner, fit="cover")
+    elif shell in {"instagram_story", "story_image"}:
+        shell_inner = draw_phone_shell()
+        story_height = round((shell_inner[2] - shell_inner[0]) * asset.height / asset.width)
+        top = (shell_inner[1] + shell_inner[3] - story_height) // 2
+        inner = (shell_inner[0], top, shell_inner[2], top + story_height)
+        paste_asset(inner)
         draw_progress(inner, count=5, active=1)
         draw.text((inner[0] + 12, inner[1] + 24), metadata["accountName"], fill=white, font=get_font(12, bold=True))
         draw.text((inner[0] + 12, inner[1] + 40), metadata["sponsorLabel"], fill="#f5f5f5", font=get_font(10))
@@ -15092,7 +14794,7 @@ def render_native_placement_preview(
         ui_elements_rendered.extend(["progress_bar", "account_name", "sponsored_label", "share_control", "cta"])
     elif shell == "instagram_reels":
         inner = draw_phone_shell()
-        paste_asset(inner, fit="cover")
+        paste_asset(inner)
         draw_action_rail(inner, ["Like", "Comment", "Share", "More"], start_y=inner[1] + 220)
         draw.text((inner[0] + 14, inner[3] - 92), f"@{metadata['accountName']}", fill=white, font=get_font(12, bold=True))
         draw_text_block(inner[0] + 14, inner[3] - 72, metadata["headline"], 12, white, inner[2] - inner[0] - 72, bold=True, max_lines=2)
@@ -15100,7 +14802,7 @@ def render_native_placement_preview(
         ui_elements_rendered.extend(["device_frame", "action_rail", "caption", "audio_row"])
     elif shell == "tiktok_infeed":
         inner = draw_phone_shell(fill="#0d0f12")
-        paste_asset(inner, fit="cover")
+        paste_asset(inner)
         draw.text((inner[0] + 14, inner[1] + 16), metadata["sponsorLabel"], fill=white, font=get_font(11, bold=True))
         draw_action_rail(inner, ["Like", "Comment", "Share"], start_y=inner[1] + 250)
         draw.text((inner[0] + 14, inner[3] - 90), f"@{metadata['accountName']}", fill=white, font=get_font(11, bold=True))
@@ -15112,7 +14814,7 @@ def render_native_placement_preview(
         ui_elements_rendered.extend(["device_frame", "sponsored_label", "action_rail", "caption", "cta"])
     elif shell == "tiktok_topview":
         inner = draw_phone_shell(fill="#0d0f12")
-        paste_asset(inner, fit="cover")
+        paste_asset(inner)
         draw.rounded_rectangle((inner[0] + 12, inner[1] + 12, inner[0] + 108, inner[1] + 34), radius=11, fill="#ffffff")
         draw.text((inner[0] + 60, inner[1] + 18), "TopView", fill=black, font=get_font(10, bold=True), anchor="ma")
         draw_action_rail(inner, ["Like", "Comment", "Share"], start_y=inner[1] + 230)
@@ -15125,7 +14827,7 @@ def render_native_placement_preview(
         ui_elements_rendered.extend(["device_frame", "topview_badge", "action_rail", "caption", "cta"])
     elif shell == "tiktok_branded_content":
         inner = draw_phone_shell(fill="#0d0f12")
-        paste_asset(inner, fit="cover")
+        paste_asset(inner)
         draw.rounded_rectangle((inner[0] + 12, inner[1] + 12, inner[0] + 152, inner[1] + 36), radius=12, fill="#ffffff33")
         draw.text((inner[0] + 82, inner[1] + 18), "Branded content", fill=white, font=get_font(10, bold=True), anchor="ma")
         draw_action_rail(inner, ["Like", "Comment", "Share"], start_y=inner[1] + 245)
@@ -15134,7 +14836,7 @@ def render_native_placement_preview(
         ui_elements_rendered.extend(["device_frame", "branded_label", "action_rail", "creator_context"])
     elif shell == "snap_top_snap":
         inner = draw_phone_shell(fill="#0f1115")
-        paste_asset(inner, fit="cover")
+        paste_asset(inner)
         draw.text((inner[0] + 14, inner[1] + 18), metadata["brandName"], fill=white, font=get_font(11, bold=True))
         draw.text((inner[2] - 14, inner[1] + 18), metadata["sponsorLabel"], fill=white, font=get_font(10), anchor="ra")
         cta = (inner[0] + 24, inner[3] - 38, inner[2] - 24, inner[3] - 10)
@@ -15144,7 +14846,7 @@ def render_native_placement_preview(
         ui_elements_rendered.extend(["device_frame", "brand_label", "sponsored_label", "cta"])
     elif shell == "snap_story_ad":
         inner = draw_phone_shell(fill="#0f1115")
-        paste_asset(inner, fit="cover")
+        paste_asset(inner)
         draw_progress(inner, count=4, active=1)
         draw.text((inner[0] + 14, inner[1] + 24), metadata["brandName"], fill=white, font=get_font(11, bold=True))
         cta = (inner[0] + 24, inner[3] - 42, inner[2] - 24, inner[3] - 10)
@@ -15159,7 +14861,7 @@ def render_native_placement_preview(
         draw_text_block(card[0] + 62, card[1] + 14, metadata["brandName"], 16, black, 220, bold=True, max_lines=1)
         draw.text((card[0] + 62, card[1] + 34), metadata["sponsorLabel"], fill=gray, font=get_font(11))
         asset_box = (card[0] + 18, card[1] + 70, card[2] - 18, card[1] + (430 if shell == "linkedin_single_image_1080x1080" else 380))
-        paste_asset(asset_box, fit="contain")
+        paste_asset(asset_box)
         draw_text_block(card[0] + 18, asset_box[3] + 14, metadata["headline"], 16, black, card[2] - card[0] - 36, bold=True, max_lines=2)
         draw_text_block(card[0] + 18, asset_box[3] + 54, metadata["description"], 12, gray, card[2] - card[0] - 36, max_lines=2)
         cta = (card[2] - 168, card[3] - 54, card[2] - 18, card[3] - 20)
@@ -15167,52 +14869,24 @@ def render_native_placement_preview(
         draw.text(((cta[0] + cta[2]) // 2, cta[1] + 8), metadata["ctaText"], fill=white, font=get_font(11, bold=True), anchor="ma")
         boxes["cta"] = list(cta)
         ui_elements_rendered.extend(["company_header", "promoted_label", "headline", "description", "cta", "social_actions"])
-    elif shell == "gdn_300x250":
-        draw.rounded_rectangle((12, 12, canvas_width - 12, canvas_height - 12), radius=12, fill=white, outline="#cdd4df")
-        draw.text((24, 22), metadata["brandName"], fill=gray, font=get_font(10, bold=True))
-        asset_box = (20, 42, canvas_width - 20, canvas_height - 66)
-        paste_asset(asset_box, fit="contain")
-        draw.rounded_rectangle((canvas_width - 98, canvas_height - 46, canvas_width - 22, canvas_height - 20), radius=10, fill=blue)
-        draw.text((canvas_width - 60, canvas_height - 39), metadata["ctaText"], fill=white, font=get_font(10, bold=True), anchor="ma")
-        ui_elements_rendered.extend(["banner_container", "brand_label", "cta"])
-    elif shell == "gdn_728x90":
-        draw.rounded_rectangle((8, 8, canvas_width - 8, canvas_height - 8), radius=10, fill=white, outline="#cdd4df")
-        asset_box = (14, 14, int(canvas_width * 0.58), canvas_height - 14)
-        paste_asset(asset_box, fit="contain")
-        draw_text_block(asset_box[2] + 12, 20, metadata["headline"], 14, black, canvas_width - asset_box[2] - 30, bold=True, max_lines=2)
-        draw.rounded_rectangle((canvas_width - 120, canvas_height - 34, canvas_width - 16, canvas_height - 12), radius=10, fill=blue)
-        draw.text((canvas_width - 68, canvas_height - 28), metadata["ctaText"], fill=white, font=get_font(10, bold=True), anchor="ma")
-        ui_elements_rendered.extend(["banner_container", "headline", "cta"])
-    elif shell == "gdn_160x600":
-        draw.rounded_rectangle((8, 8, canvas_width - 8, canvas_height - 8), radius=10, fill=white, outline="#cdd4df")
-        asset_box = (18, 18, canvas_width - 18, 360)
-        paste_asset(asset_box, fit="contain")
-        draw_text_block(18, 382, metadata["headline"], 13, black, canvas_width - 36, bold=True, max_lines=3)
-        draw_text_block(18, 448, metadata["description"], 10, gray, canvas_width - 36, max_lines=4)
-        draw.rounded_rectangle((18, canvas_height - 52, canvas_width - 18, canvas_height - 18), radius=10, fill=blue)
-        draw.text((canvas_width // 2, canvas_height - 43), metadata["ctaText"], fill=white, font=get_font(10, bold=True), anchor="ma")
-        ui_elements_rendered.extend(["banner_container", "headline", "description", "cta"])
-    elif shell == "gdn_320x50":
-        draw.rounded_rectangle((8, 8, canvas_width - 8, canvas_height - 8), radius=10, fill=white, outline="#cdd4df")
-        asset_box = (14, 14, 102, canvas_height - 14)
-        paste_asset(asset_box, fit="contain")
-        draw_text_block(112, 16, metadata["headline"], 10, black, canvas_width - 200, bold=True, max_lines=2)
-        draw.rounded_rectangle((canvas_width - 88, 14, canvas_width - 16, canvas_height - 14), radius=8, fill=blue)
-        draw.text((canvas_width - 52, 20), metadata["ctaText"], fill=white, font=get_font(9, bold=True), anchor="ma")
-        ui_elements_rendered.extend(["banner_container", "headline", "cta"])
-    elif shell == "gdn_300x600":
-        draw.rounded_rectangle((10, 10, canvas_width - 10, canvas_height - 10), radius=10, fill=white, outline="#cdd4df")
-        asset_box = (18, 18, canvas_width - 18, 340)
-        paste_asset(asset_box, fit="contain")
-        draw_text_block(18, 362, metadata["headline"], 16, black, canvas_width - 36, bold=True, max_lines=3)
-        draw_text_block(18, 440, metadata["description"], 11, gray, canvas_width - 36, max_lines=4)
-        draw.rounded_rectangle((18, canvas_height - 54, canvas_width - 18, canvas_height - 18), radius=12, fill=blue)
-        draw.text((canvas_width // 2, canvas_height - 44), metadata["ctaText"], fill=white, font=get_font(11, bold=True), anchor="ma")
-        ui_elements_rendered.extend(["banner_container", "headline", "description", "cta"])
+    elif placement_id.startswith("gdn-"):
+        # A fixed display ad occupies the entire purchased slot.
+        paste_asset((12, 12, 12 + asset_width, 12 + asset_height))
+        ui_elements_rendered.append("banner_container")
+    elif shell in {"google_responsive_landscape", "google_responsive_square"}:
+        draw.rounded_rectangle((16, 16, canvas_width - 16, canvas_height - 16), radius=16, fill=white)
+        draw.text((36, 34), "Publisher article", fill=gray, font=get_font(14))
+        draw_text_block(36, 100, "Article headline with responsive ad slot", 26, black, 420, bold=True)
+        slot_x, slot_y, slot_width = 500, 100, 340
+        slot_bottom = slot_y + round(slot_width * asset.height / asset.width)
+        draw.text((slot_x, slot_y - 24), "Advertisement", fill=gray, font=get_font(12))
+        paste_asset((slot_x, slot_y, slot_x + slot_width, slot_bottom))
+        draw_text_block(slot_x, slot_bottom + 12, metadata["headline"], 16, black, slot_width, bold=True)
+        ui_elements_rendered.extend(["publisher_header", "ad_slot", "headline"])
     elif shell == "youtube_instream":
         draw.rounded_rectangle((20, 20, canvas_width - 20, canvas_height - 20), radius=18, fill="#121212")
         player = (34, 34, canvas_width - 34, 474)
-        paste_asset(player, fit="cover")
+        paste_asset(player)
         draw.rectangle((player[0], player[3] - 8, player[2], player[3]), fill="#2b2c31")
         draw.rectangle((player[0], player[3] - 8, player[0] + int((player[2] - player[0]) * 0.24), player[3]), fill="#ff0033")
         draw.rounded_rectangle((player[0] + 12, player[1] + 12, player[0] + 70, player[1] + 32), radius=8, fill="#00000099")
@@ -15227,7 +14901,7 @@ def render_native_placement_preview(
         ui_elements_rendered.extend(["player_context", "ad_label", "progress_bar", "cta"])
     elif shell == "youtube_shorts":
         inner = draw_phone_shell(fill="#0d0f12")
-        paste_asset(inner, fit="cover")
+        paste_asset(inner)
         draw_action_rail(inner, ["Like", "Comment", "Share"], start_y=inner[1] + 238)
         draw_text_block(inner[0] + 14, inner[3] - 86, metadata["headline"], 12, white, inner[2] - inner[0] - 78, bold=True, max_lines=2)
         draw_text_block(inner[0] + 14, inner[3] - 54, metadata["description"], 10, "#ececec", inner[2] - inner[0] - 78, max_lines=2)
@@ -15243,7 +14917,7 @@ def render_native_placement_preview(
         draw.rounded_rectangle(cta, radius=18, fill=black)
         draw.text(((cta[0] + cta[2]) // 2, cta[1] + 11), metadata["ctaText"], fill=white, font=get_font(11, bold=True), anchor="ma")
         asset_box = (canvas_width // 2 + 20, 94, canvas_width - 36, canvas_height - 42)
-        paste_asset(asset_box, fit="contain")
+        paste_asset(asset_box)
         boxes["cta"] = list(cta)
         ui_elements_rendered.extend(["publisher_header", "headline", "description", "cta"])
 
@@ -16106,37 +15780,6 @@ def analyze_localize_v212_ocr_translations(blocks: list[TextBlock], target_langu
     except Exception as exc:
         print(f"[localize-v2.1.2] OpenAI Terra localization failed: {exc}", flush=True)
 
-    # Independent provider fallback keeps localization available during an
-    # OpenAI outage without changing the deterministic render contract.
-    try:
-        if vertex_available():
-            parsed = generate_vertex_gemini_json(prompt, timeout=int(os.getenv("VERTEX_GEMINI_TIMEOUT", "55")))
-            if isinstance(parsed.get("blocks"), list):
-                parsed["analysis_provider"] = "vertex-gemini-v5-polygon-nm-style-fallback"
-                parsed = ensure_v212_translation_coverage(parsed, candidates, target_language)
-                if missing_expressive_punctuation(parsed, candidates):
-                    retry = generate_vertex_gemini_json(
-                        {**prompt, "retry_reason": "Dropped required expressive punctuation."},
-                        timeout=int(os.getenv("VERTEX_GEMINI_TIMEOUT", "55")),
-                    )
-                    if isinstance(retry.get("blocks"), list):
-                        retry["analysis_provider"] = "vertex-gemini-v5-polygon-retry-punctuation"
-                        parsed = ensure_v212_translation_coverage(retry, candidates, target_language)
-                if natural_language_violations(parsed, candidates, target_language):
-                    retry = generate_vertex_gemini_json(
-                        {
-                            **prompt,
-                            "retry_reason": "Fix literal target-language wording while preserving source_word_ids style mapping.",
-                            "previous_response": parsed,
-                        },
-                        timeout=int(os.getenv("VERTEX_GEMINI_TIMEOUT", "55")),
-                    )
-                    if isinstance(retry.get("blocks"), list):
-                        retry["analysis_provider"] = "vertex-gemini-v5-polygon-retry-natural-language"
-                        parsed = ensure_v212_translation_coverage(retry, candidates, target_language)
-                return finalize_v212_translation_payload(parsed, candidates, target_language)
-    except Exception as exc:
-        print(f"[localize-v2.1.2] Vertex Gemini localization fallback failed: {exc}", flush=True)
     return finalize_v212_translation_payload(
         ensure_v212_translation_coverage({"analysis_provider": "deterministic-ocr-fallback", "blocks": []}, candidates, target_language),
         candidates,
@@ -18331,11 +17974,7 @@ def build_localize_assets(paths: list[Path], languages: list[str], output_format
         refine_overlay_text_colors(source_image, blocks)
         raw_ocr_blocks = list(blocks)
         source_language = detect_source_language(blocks)
-        try:
-            translated_by_language = translate_with_gpt4o(blocks, languages)
-        except Exception as exc:
-            print(f"[translation] OpenAI translation failed, trying Gemini fallback: {exc}", flush=True)
-            translated_by_language = translate_with_gemini(blocks, languages)
+        translated_by_language = translate_with_gpt4o(blocks, languages)
         for language, translated_strings in translated_by_language.items():
             translations_summary[language] = translated_strings
             translated_blocks, editor_text = apply_translations(blocks, translated_strings, language)
@@ -18927,17 +18566,12 @@ async def build_resize_assets(paths: list[Path], placement_ids: list[str], outpu
     (job_dir / parity_report_filename).write_text(json.dumps(parity_report, ensure_ascii=False, indent=2), encoding="utf-8")
 
     if resize_pipeline_name() == "v7":
-        try:
-            rendered_v7 = build_resize_v7_renders(paths, canonical_placement_ids, custom_width, custom_height, job_dir)
-        except Exception as exc:
-            print(f"[resize-v7] failed, falling back to legacy resize: {exc}", flush=True)
-            rendered_v7 = None
-        if rendered_v7 is not None:
-            return finish_resize_outputs(
-                rendered_v7, paths, canonical_placement_ids, resolved_creative_modes, output_format,
-                custom_width, custom_height, job_dir, parity_report_filename, resize_mode, resize_strategy,
-                smart_reframe_enabled, safe_resize_strategy,
-            )
+        rendered_v7 = build_resize_v7_renders(paths, canonical_placement_ids, custom_width, custom_height, job_dir)
+        return finish_resize_outputs(
+            rendered_v7, paths, canonical_placement_ids, resolved_creative_modes, output_format,
+            custom_width, custom_height, job_dir, parity_report_filename, resize_mode, resize_strategy,
+            smart_reframe_enabled, safe_resize_strategy,
+        )
 
     source_entries: list[dict[str, Any]] = []
     for image_path in image_paths(paths):
@@ -19064,7 +18698,7 @@ def build_resize_v7_renders(
 ) -> dict[str, list[dict[str, Any]]]:
     import pickle
 
-    from app import resize_v7
+    from app import localize_v7, resize_v7
 
     def lama(image: Image.Image, mask: Image.Image) -> Image.Image | None:
         return run_replicate_lama_inpaint(image, mask)
@@ -19073,15 +18707,35 @@ def build_resize_v7_renders(
     for image_path in image_paths(paths):
         source_image = Image.open(image_path).convert("RGB")
         targets = [(pid, *resolve_resize_dimensions(pid, custom_width, custom_height)) for pid in placement_ids]
-        results, model = resize_v7.resize_creative(image_path, targets, inpaint=lama)
-        model_path = job_dir / f"{sanitize_stem(image_path)}-resize-v7-model.pkl"
+        content_boxes = {
+            pid: resize_v7.placement_content_box(width, height, placement_overlay_zones(pid))
+            for pid, width, height in targets
+        }
+        model_path = None
+        focus_bbox = (0, 0, source_image.width, source_image.height)
         try:
-            model_path.write_bytes(pickle.dumps(model))
-        except Exception as exc:
-            print(f"[resize-v7] could not store layer model: {exc}", flush=True)
-        (job_dir / f"debug-{sanitize_stem(image_path)}-resize-v7-layers.json").write_text(json.dumps(model.report, ensure_ascii=False, indent=2), encoding="utf-8")
-        model.scene_clean.save(job_dir / f"debug-{sanitize_stem(image_path)}-resize-v7-scene.png", "PNG")
-        print(f"[resize-v7] {image_path.name} layers={json.dumps(model.report, ensure_ascii=False)[:600]}", flush=True)
+            results, model = resize_v7.resize_creative(image_path, targets, content_boxes=content_boxes, inpaint=lama)
+        except localize_v7.LocalizeError as exc:
+            print(f"[resize-v7] {image_path.name}: layer analysis unavailable: {exc}", flush=True)
+            results = {
+                pid: (
+                    resize_v7.preserve_source(source_image, width, height, content_boxes[pid]),
+                    {"strategy": "resize_v7_preserve_source", "productionReady": False},
+                )
+                for pid, width, height in targets
+            }
+        else:
+            for _, meta in results.values():
+                meta["analysisProvider"] = model.report.get("analysis_provider")
+            focus_bbox = tuple(model.hero_box)
+            try:
+                path = job_dir / f"{sanitize_stem(image_path)}-resize-v7-model.pkl"
+                path.write_bytes(pickle.dumps(model))
+                model_path = str(path)
+            except Exception as exc:
+                print(f"[resize-v7] could not store layer model: {exc}", flush=True)
+            (job_dir / f"debug-{sanitize_stem(image_path)}-resize-v7-layers.json").write_text(json.dumps(model.report, ensure_ascii=False, indent=2), encoding="utf-8")
+            model.scene_clean.save(job_dir / f"debug-{sanitize_stem(image_path)}-resize-v7-scene.png", "PNG")
         for placement_id, (image, meta) in results.items():
             print(f"[resize-v7] {image_path.name} {placement_id} {meta.get('family')} {meta.get('scene')} {meta.get('seconds')}s", flush=True)
             rendered[placement_id].append(
@@ -19089,10 +18743,10 @@ def build_resize_v7_renders(
                     "source_name": image_path.name,
                     "rendered": image,
                     "source_image": source_image,
-                    "focus_bbox": tuple(model.hero_box),
+                    "focus_bbox": focus_bbox,
                     "reframe_plan": None,
                     "visual_analysis": None,
-                    "render_meta": {**meta, "pipeline": "resize-v7-layers", "modelPath": str(model_path)},
+                    "render_meta": {**meta, "pipeline": "resize-v7-layers", "modelPath": model_path},
                 }
             )
     return rendered
@@ -19139,8 +18793,10 @@ def finish_resize_outputs(
             active_reframe_plan = rendered_set[active_index].get("reframe_plan")
             active_visual_analysis = rendered_set[active_index].get("visual_analysis")
             active_render_meta = rendered_set[active_index].get("render_meta") or {}
-            analysis_provider = smart_reframe_analysis_provider(active_visual_analysis)
+            analysis_provider = active_render_meta.get("analysisProvider") or smart_reframe_analysis_provider(active_visual_analysis)
             resize_warnings = merge_resize_warnings(canonical_id, active_reframe_plan)
+            if active_render_meta.get("productionReady") is False and active_render_meta.get("pipeline") == "resize-v7-layers":
+                resize_warnings.append("Layer analysis or layout failed. Review the preserved original before export.")
             strategy_slug = sanitize_debug_token(active_render_meta.get("strategy") or (active_reframe_plan.expansion.strategy.value if active_reframe_plan is not None else resize_strategy))
             bucket_slug = sanitize_debug_token(active_reframe_plan.logic_bucket.value if active_reframe_plan is not None else "legacy")
             filename = resize_filename(image_path, canonical_id, output_format)
@@ -19450,20 +19106,29 @@ def regenerate_localize_asset(job_dir: Path, asset_meta: dict[str, Any], edit: E
 
 
 def regenerate_resize_asset(job_dir: Path, asset_meta: dict[str, Any], edit: EditRequest) -> OutputAsset:
-    if asset_meta.get("pipeline") == "resize-v7-layers" and asset_meta.get("resizeModelPath") and Path(asset_meta["resizeModelPath"]).exists():
+    if asset_meta.get("pipeline") == "resize-v7-layers":
+        model_path = asset_meta.get("resizeModelPath")
+        if not model_path or not Path(model_path).is_file():
+            raise HTTPException(status_code=422, detail="Resize layers are unavailable. Run Resize again before editing.")
         import pickle
 
         from app import resize_v7
 
-        model = pickle.loads(Path(asset_meta["resizeModelPath"]).read_bytes())
+        model = pickle.loads(Path(model_path).read_bytes())
+        width, height = int(asset_meta["width"]), int(asset_meta["height"])
+        zones = placement_overlay_zones(asset_meta.get("placement_id") or "custom-display")
         rendered, render_meta = resize_v7.compose_adjusted(
-            model, int(asset_meta["width"]), int(asset_meta["height"]),
+            model, width, height,
             zoom=max(0.5, min(2.0, edit.scale / 100.0)), dx=float(edit.x), dy=float(edit.y),
+            content_box=resize_v7.placement_content_box(width, height, zones),
         )
         output_path = job_dir / asset_meta["filename"]
         save_image_output(rendered, output_path, output_path.suffix.lower().lstrip(".") or "png")
         asset_meta["renderMeta"] = {**render_meta, "pipeline": "resize-v7-layers"}
         asset_meta["scale"] = edit.scale
+        preview_filename = f"{output_path.stem}-preview-{uuid4().hex[:8]}.png"
+        rendered.save(job_dir / preview_filename, "PNG")
+        asset_meta["resizedAsset"] = f"/api/download/{job_dir.name}/{preview_filename}"
         return OutputAsset(
             placement_id=asset_meta.get("placement_id"),
             filename=asset_meta["filename"],
@@ -19475,6 +19140,7 @@ def regenerate_resize_asset(job_dir: Path, asset_meta: dict[str, Any], edit: Edi
             language=None,
             translated_text="",
             extracted_blocks=[],
+            debug={"renderMeta": render_meta, "resizedAsset": asset_meta["resizedAsset"]},
         )
     source_image = Image.open(asset_meta["source_path"]).convert("RGB")
     focus_bbox = build_resize_focus_bbox(source_image)
@@ -19541,17 +19207,10 @@ def health() -> dict[str, str]:
         "localize_qa_model": os.getenv("ADAPTIFAI_LOCALIZE_QA_MODEL", "gpt-5.6-luna"),
         "localize_escalation_model": os.getenv("ADAPTIFAI_LOCALIZE_ESCALATION_MODEL", "gpt-5.6-sol"),
         "openai_image_model": os.getenv("ADAPTIFAI_OPENAI_IMAGE_MODEL", "gpt-image-2"),
-        "vertex_gemini_model": vertex_gemini_model(),
-        "smart_reframe_analysis_provider": os.getenv("ADAPTIFAI_SMART_REFRAME_ANALYSIS_PROVIDER", "auto"),
+        "resize_analysis_provider": "openai",
+        "smart_reframe_analysis_provider": "heuristic" if os.getenv("ADAPTIFAI_SMART_REFRAME_ANALYSIS_PROVIDER", "").lower() in {"heuristic", "local", "off", "disabled"} else "openai",
         "smart_reframe_analysis_fallback_model": os.getenv("ADAPTIFAI_SMART_REFRAME_ANALYSIS_MODEL", "gpt-5.6-terra"),
-        "openrouter_configured": "true" if bool(os.getenv("OPENROUTER_API_KEY", "").strip()) else "false",
-        "openrouter_smart_reframe_model": (
-            os.getenv("ADAPTIFAI_OPENROUTER_SMART_REFRAME_MODEL")
-            or os.getenv("ADAPTIFAI_OPENROUTER_MODEL")
-            or os.getenv("OPENROUTER_MODEL")
-            or ""
-        ),
-        "resize_ai_layout_provider": os.getenv("ADAPTIFAI_RESIZE_AI_LAYOUT_PROVIDER", "auto"),
+        "resize_ai_layout_provider": "openai",
         "resize_ai_layout_planner": os.getenv("ADAPTIFAI_RESIZE_AI_LAYOUT_PLANNER", "1"),
         "resize_ai_layout_model": os.getenv("ADAPTIFAI_RESIZE_AI_LAYOUT_MODEL", "gpt-5.6-luna"),
         "resize_outpaint_strategy": "aspect-family-master" if env_flag("ADAPTIFAI_ENABLE_RESIZE_ASPECT_FAMILY_OUTPAINT", "1") else "per-placement",
