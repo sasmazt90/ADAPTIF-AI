@@ -66,6 +66,7 @@ class TextLayer:
     priority: int
     button: Button | None = None
     short_lines: list[str] = field(default_factory=list)  # shorter wording for tiny formats
+    panel_art: Image.Image | None = None  # source lettering/button on its original solid backdrop
 
     @property
     def role(self) -> str:
@@ -98,6 +99,7 @@ class CreativeModel:
     logo_home: str = "scene"  # where the designer put the logo: scene | panel
     attached_badges: list[bool] = field(default_factory=list)  # badge glued onto the hero (sticker on a pack)
     report: dict[str, Any] = field(default_factory=dict)
+    original_scene: Image.Image | None = None  # intact photo with branding and offers
 
 
 # ---------------------------------------------------------------------------
@@ -120,6 +122,7 @@ def _resize_payload(lines: list[v7.OcrLine], size: tuple[int, int]) -> dict[str,
             "role: logo | headline | subheadline | body | badge | price | cta | disclaimer | scene_text. The small tagline printed with a logo is part of the logo element.",
             "scene_text = text that is part of the photo or product itself (packaging and labels, signs, menus, screens, licence plates, clothing). It is never moved or removed.",
             "priority: 1 = must appear in every size (logo, main headline, main offer/badge, CTA); 2 = keep when there is room (subheadline, secondary claims); 3 = drop first (disclaimer, legal, fine print).",
+            "Copy containing offer conditions such as prepaid-only pricing or eligibility is priority 1, even if it is typeset as a subtitle.",
             "container_box_xyxy: for a CTA button, badge frame, sticker or label shape that belongs to the element, the pixel box of that whole shape; otherwise null.",
             "hero_box_xyxy: pixel box of the main visual subject (product, vehicle, person, packshot) - the thing that must never be cropped. Exclude copy and logos. null if the creative has no hero visual.",
             "align, font_style (sans, condensed_sans, serif, slab, script, display), font_weight (100-900), uppercase, uniform_size as seen in the creative.",
@@ -381,7 +384,16 @@ def detect_panel(clean: Image.Image) -> Panel | None:
         data = rgb if axis == 0 else rgb.transpose(1, 0, 2)
         medians = np.median(data, axis=1)
         frac = (np.abs(data - medians[:, None, :]).max(axis=2) < 16).mean(axis=1)
-        flat = frac > 0.97
+        # Copy may cover most of a panel row. Check both margins against each
+        # other and against the interior before treating that row as a solid band.
+        rim = max(1, data.shape[1] // 40)
+        first = np.median(data[:, :rim], axis=1)
+        last = np.median(data[:, -rim:], axis=1)
+        same_margin = np.abs(first - last).max(axis=1) < 8
+        background_share = (np.abs(data - first[:, None]).max(axis=2) < 10).mean(axis=1)
+        panel_row = same_margin & (background_share >= 0.15)
+        medians[panel_row] = first[panel_row]
+        flat = (frac > 0.97) | panel_row
         # Tolerate short interruptions (an element we could not remove).
         gap_limit = int(0.08 * len(flat))
         index = 0
@@ -394,6 +406,7 @@ def detect_panel(clean: Image.Image) -> Panel | None:
                     before, after = medians[index - 1], medians[end]
                     if np.abs(before - after).max() < 16:
                         flat[index:end] = True
+                        medians[index:end] = (before + after) / 2
                 index = end
             else:
                 index += 1
@@ -540,6 +553,8 @@ def decompose(
         priority = int(v7._clamp(v7._safe_float(raw.get("priority"), 2), 1, 3))
         if element.role in {"headline", "cta", "button"}:
             priority = 1
+        elif element.role in {"subheadline", "body", "offer"} and any("%" in line for line in element.source_lines):
+            priority = 1
         elif element.role in {"disclaimer", "legal"}:
             priority = 3
         container = _clip_box(raw.get("container_box_xyxy"), size) if raw.get("container_box_xyxy") else None
@@ -604,6 +619,24 @@ def decompose(
             short = [x.upper() for x in short]
         texts.append(TextLayer(element=element, calibrations=calibrations, color=colour, priority=priority, button=button, short_lines=short))
 
+    panel = detect_panel(source)
+    if panel is not None and panel.side != "full":
+        # Flat panel pixels are known exactly, including under dense lettering.
+        x0, y0, x1, y1 = panel.box
+        for layer in texts:
+            lx, ly, rx, by = _expand(layer.box, 3, size)
+            lx, ly, rx, by = max(lx, x0), max(ly, y0), min(rx, x1), min(by, y1)
+            if lx < rx and ly < by:
+                if (lx, ly, rx, by) == _expand(layer.box, 3, size):
+                    # Tighten on all source ink, including trademark details,
+                    # the button shape and any multi-colour lettering.
+                    patch = source.crop((lx, ly, rx, by))
+                    ink = np.abs(np.asarray(patch, dtype=np.int16) - panel.color).max(axis=2) > 20
+                    ys, xs = np.nonzero(ink)
+                    if xs.size:
+                        layer.panel_art = patch.crop((xs.min(), ys.min(), xs.max() + 1, ys.max() + 1)).convert("RGBA")
+                base[ly:by, lx:rx] = panel.color
+                textured[ly:by, lx:rx] = False
     inpaint_provider = "analytic-surface"
     scene_clean_arr = np.clip(base, 0, 255).astype(np.uint8)
     if textured.any():
@@ -644,7 +677,7 @@ def decompose(
         bgr = cv2.inpaint(cv2.cvtColor(np.asarray(clean), cv2.COLOR_RGB2BGR), badge_textured.astype(np.uint8) * 255, 7, cv2.INPAINT_TELEA)
         clean = Image.fromarray(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
 
-    panel = detect_panel(clean)
+    panel = panel or detect_panel(clean)
     width, height = size
     if panel is None or panel.side == "full":
         scene_box: Box = (0, 0, width, height)
@@ -709,7 +742,11 @@ def decompose(
         attached.append(overlap > 0.25 * (b[2] - b[0]) * (b[3] - b[1]))
     report["logo_home"] = logo_home
     report["attached_badges"] = attached
+    original_scene = None
+    if panel is not None and panel.side != "full" and not any(_overlaps(layer.box, scene_box) for layer in texts):
+        original_scene = source.crop(scene_box)
     return CreativeModel(
+        original_scene=original_scene,
         logo_home=logo_home,
         attached_badges=attached,
         size=size,
@@ -830,6 +867,10 @@ def render_text_block(
 
 def render_layer(layer: TextLayer, scale: float, max_width: float, *, single_line: bool = False, align: str | None = None) -> Image.Image:
     """Copy block, or a redrawn button around it."""
+    art = getattr(layer, "panel_art", None)
+    if art is not None:
+        k = min(scale, max_width / art.width)
+        return art.resize((max(1, round(art.width * k)), max(1, round(art.height * k))), Image.Resampling.LANCZOS)
     if layer.button is None:
         return render_text_block(layer, scale, max_width, single_line=single_line, align=align)
     bx0, by0, bx1, by1 = layer.button.box
@@ -1044,11 +1085,6 @@ def _scene_boxes(model: CreativeModel, with_badges: bool) -> list[Box]:
     return boxes
 
 
-def scene_scale_for(model: CreativeModel, safe: tuple[float, float, float, float], with_badges: bool, fill: float = 0.94) -> float:
-    ix0, iy0, ix1, iy1 = _union(_scene_boxes(model, with_badges))
-    return min((safe[2] - safe[0]) * fill / max(1, ix1 - ix0), (safe[3] - safe[1]) * fill / max(1, iy1 - iy0))
-
-
 def place_scene(
     model: CreativeModel,
     area_w: int,
@@ -1057,18 +1093,24 @@ def place_scene(
     *,
     with_badges: bool = True,
     fill: float = 0.94,
+    keep_original_scene: bool = False,
 ) -> ScenePlacement:
     """Scale and position the scene so the important content is as large as
     the safe area allows.  The area is covered by cropping where possible;
     only what cannot be covered is continued (flat/smooth backdrops
     analytically, photographs generatively)."""
-    source = (model.scene_clean if with_badges else model.clean).crop(model.scene_box)
+    original = getattr(model, "original_scene", None) if keep_original_scene else None
+    source = original if original is not None else (model.scene_clean if with_badges else model.clean).crop(model.scene_box)
     sx0, sy0 = model.scene_box[0], model.scene_box[1]
     sw, sh = source.size
-    ix0, iy0, ix1, iy1 = _union(_scene_boxes(model, with_badges))
+    protected = _scene_boxes(model, with_badges)
+    if original is not None and model.logo is not None and model.logo_home == "scene":
+        protected.append(model.logo.box)
+    ix0, iy0, ix1, iy1 = _union(protected)
     ix0, iy0, ix1, iy1 = ix0 - sx0, iy0 - sy0, ix1 - sx0, iy1 - sy0
     bx0, by0, bx1, by1 = safe or (0, 0, area_w, area_h)
-    scale = scene_scale_for(model, (bx0, by0, bx1, by1), with_badges, fill)
+    limit = min((bx1 - bx0) / max(1, ix1 - ix0), (by1 - by0) / max(1, iy1 - iy0))
+    scale = limit * fill
     cover = max(area_w / sw, area_h / sh)
     # If the important content almost fills the area anyway, prefer covering
     # (a slightly bigger hero) over inventing background.
@@ -1076,7 +1118,7 @@ def place_scene(
         scale = cover
     adjust = SCENE_ADJUST.get()
     zoom = float(adjust.get("zoom", 1.0) or 1.0)
-    scale = min(scale * zoom, scene_scale_for(model, (bx0, by0, bx1, by1), with_badges, 1.0))
+    scale = min(scale * zoom, limit)
     sw_s, sh_s = sw * scale, sh * scale
 
     def axis_offset(lo: float, hi: float, i0: float, i1: float, size_scaled: float, area: float) -> float:
@@ -1106,6 +1148,18 @@ def place_scene(
     # Keep the protected scene inside its layout area after editor adjustments.
     ox = min(max(ox, bx0 - ix0 * scale), bx1 - ix1 * scale)
     oy = min(max(oy, by0 - iy0 * scale), by1 - iy1 * scale)
+    if original is not None:
+        # Where the source photo cuts the subject, keep the cut at the edge
+        # shared with the panel. Only exposed background may be outpainted.
+        hx0, hy0, hx1, hy1 = model.hero_box
+        if hx1 >= model.scene_box[2] - 3:
+            ox = area_w - sw_s
+        elif hx0 <= sx0 + 3:
+            ox = 0.0
+        if hy1 >= model.scene_box[3] - 3:
+            oy = area_h - sh_s
+        elif hy0 <= sy0 + 3:
+            oy = 0.0
     resample = Image.Resampling.LANCZOS
     scaled = source.resize((max(1, round(sw_s)), max(1, round(sh_s))), resample)
     meta: dict[str, Any] = {"sceneScale": round(scale, 3), "scene": "cover-crop", "badgesInScene": with_badges}
@@ -1123,7 +1177,12 @@ def place_scene(
     arr = np.asarray(scaled).astype(np.float64)
     canvas[cy0:cy1, cx0:cx1] = arr[cy0 - py : cy1 - py, cx0 - px : cx1 - px]
     known[cy0:cy1, cx0:cx1] = True
-    if not known.all():
+    compact = min(area_w, area_h) <= 100
+    if not known.all() and (original is not None or compact):
+        crop = scaled.crop((cx0 - px, cy0 - py, cx1 - px, cy1 - py))
+        image = extend_to_frame(crop, area_w, area_h, cx0, cy0, generative=not compact)
+        meta["scene"] = "extend-original-photo" if original is not None else "extend-banner-background"
+    elif not known.all():
         missing = 1.0 - known.mean()
         texture = _border_texture(np.asarray(scaled.convert("L"), dtype=np.float64))
         meta.update({"scene": "extend-membrane", "missingRatio": round(missing, 3), "borderTexture": round(texture, 2)})
@@ -1172,20 +1231,10 @@ def _scene_with_badges(
     safe: tuple[float, float, float, float],
     meta: dict[str, Any],
 ) -> ScenePlacement:
-    """Fit the hero and its scene offers together. Reserve a separate row for
-    offers originally on a copy panel that would disappear when it is redrawn."""
+    """Fit the hero and its scene offers together in the reserved space."""
     ax0, ay0, ax1, ay1 = area
-    x0, y0, x1, y1 = safe
-    panel_badges = [badge for badge in model.badges if not _overlaps(badge.box, model.scene_box)]
-    row = []
-    if panel_badges:
-        slot_width = (x1 - x0) / len(panel_badges)
-        row = [_scale_sprite(badge, (y1 - y0) * 0.20, max_w=slot_width * 0.9) for badge in panel_badges]
-        safe = (x0, y0 + max(sprite.height for sprite in row) + 2, x1, y1)
-    placement = place_scene(model, ax1 - ax0, ay1 - ay0, safe, with_badges=True)
+    placement = place_scene(model, ax1 - ax0, ay1 - ay0, safe, with_badges=True, keep_original_scene=True)
     canvas.paste(placement.image, (ax0, ay0))
-    for index, sprite in enumerate(row):
-        _paste(canvas, sprite, ax0 + x0 + (index + 0.5) * slot_width - sprite.width / 2, ay0 + y0)
     meta["badgeMode"] = "on-scene"
     return placement
 
@@ -1247,13 +1296,14 @@ def _compose_text_stack(
     *,
     align: str = "center",
     target_cap: float | None = None,
+    retain_copy: bool = False,
 ) -> tuple[Image.Image | None, dict[str, Any]]:
     """Fit the copy into `box`. Keep as much copy as possible while the
     headline stays at a readable size; drop fine print first."""
     bw, bh = box[2] - box[0], box[3] - box[1]
     W_ref = min(bw, bh) if target_cap is None else 0
     target = target_cap if target_cap is not None else 0.08 * W_ref
-    min_legible = max(7.0, 0.22 * target)
+    min_legible = 7.0 if retain_copy else max(7.0, 0.22 * target)
     options = []
     for max_priority in (3, 2, 1):
         layers = _text_layers(model, max_priority)
@@ -1274,7 +1324,8 @@ def _compose_text_stack(
         options.append((max_priority, layers, fitted, _headline_cap(layers, fitted[0])))
     if not options:
         return None, {"textScale": 0, "keptPriority": 0}
-    chosen = next((option for option in options if option[3] >= target), max(options, key=lambda o: o[3]))
+    readable = max(9.0, target * 0.55) if retain_copy else target
+    chosen = next((option for option in options if option[3] >= readable), max(options, key=lambda o: o[3]))
     max_priority, layers, (scale, images, gaps), cap = chosen
     total = _stack_height(images, gaps)
     stack = Image.new("RGBA", (max(1, int(bw)), int(math.ceil(total)) + 1), (0, 0, 0, 0))
@@ -1373,7 +1424,7 @@ def placement_content_box(width: int, height: int, zones: list[dict[str, Any]]) 
     return left, top, right, bottom
 
 
-def extend_to_frame(image: Image.Image, width: int, height: int, left: int, top: int) -> Image.Image:
+def extend_to_frame(image: Image.Image, width: int, height: int, left: int, top: int, *, generative: bool = True) -> Image.Image:
     """Continue the backdrop through the overlay margins and preserve every fitted pixel."""
     rgb = image.convert("RGB")
     if rgb.size == (width, height):
@@ -1391,11 +1442,20 @@ def extend_to_frame(image: Image.Image, width: int, height: int, left: int, top:
             return
         depth = min(12, len(rows) - 1)
         edge = rows[0].astype(np.float32)
-        slope = (edge - rows[depth]) / max(1, depth)
+        import cv2  # type: ignore
+
+        # Continue the lighting, without dragging individual JPEG/noise pixels
+        # into long parallel lines. Bilateral filtering respects panel edges.
+        smooth = cv2.bilateralFilter(np.ascontiguousarray(edge[None]), 31, 24, 12)[0]
+        inside = cv2.bilateralFilter(np.ascontiguousarray(rows[depth:depth + 1].astype(np.float32)), 31, 24, 12)[0]
+        # Carry luminance across the seam. Extrapolating JPEG chroma noise
+        # independently per channel gives neutral studio backdrops a colour cast.
+        slope = ((smooth - inside) @ np.array([0.2126, 0.7152, 0.0722], dtype=np.float32))[:, None] / max(1, depth)
         distance = np.arange(1, len(target) + 1, dtype=np.float32)
         falloff = 32 * (1 - np.exp(-distance / 32))
-        for row, step in zip(target, falloff):
-            row[:] = np.clip(edge + np.clip(slope * step, -32, 32), 0, 255)
+        for d, (row, step) in enumerate(zip(target, falloff), 1):
+            base = smooth + (edge - smooth) * math.exp(-d / 3)
+            row[:] = np.rint(np.clip(base + np.clip(slope * step, -16, 16), 0, 255))
 
     # Fill horizontal margins first so the vertical extension includes corners.
     extend_edge(src.swapaxes(0, 1), inner[:, :left][:, ::-1].swapaxes(0, 1))
@@ -1407,7 +1467,7 @@ def extend_to_frame(image: Image.Image, width: int, height: int, left: int, top:
         (top, src[:12]), (bottom, src[-12:]), (left, src[:, :12]), (right, src[:, -12:])
     ) if margin]
     threshold = float(os.getenv("ADAPTIFAI_RESIZE_V7_TEXTURE_FOR_PROVIDER", "6"))
-    if any(_border_texture(strip.mean(axis=2)) > threshold for strip in borders):
+    if generative and any(_border_texture(strip.mean(axis=2)) > threshold for strip in borders):
         known = np.zeros((height, width), dtype=bool)
         known[top:top + rgb.height, left:left + rgb.width] = True
         generated = _provider_outpaint(frame, known)
@@ -1494,6 +1554,35 @@ def _compose_same_aspect(model: CreativeModel, W: int, H: int, meta: dict[str, A
     return canvas
 
 
+def _original_copy_stack(model: CreativeModel, width: int, height: int) -> tuple[Image.Image, dict[str, Any]]:
+    """Size each original typographic unit for its role, then center the stack.
+    A tall source's fine print and line spacing must not set its headline size."""
+    rows = []
+    for layer in model.texts:
+        art = layer.panel_art
+        if layer.role == "headline":
+            max_width, max_height = width, height * 0.58
+        elif layer.button or layer.role == "cta":
+            max_width, max_height = width * 0.54, height * 0.20
+        elif layer.priority == 3:
+            max_width, max_height = width * 0.62, height * 0.08
+        else:
+            max_width, max_height = width * 0.88, height * 0.24
+        k = min(max_width / art.width, max_height / art.height, 3.0)
+        rows.append((art, k))
+    gap = min(14, max(4, round(height * 0.026)))
+    available = max(1, height - gap * (len(rows) - 1))
+    fit = min(1, available / sum(art.height * k for art, k in rows))
+    images = [art.resize((max(1, int(art.width * k * fit)), max(1, int(art.height * k * fit))), Image.Resampling.LANCZOS)
+              for art, k in rows]
+    stack = Image.new("RGBA", (width, sum(im.height for im in images) + gap * (len(images) - 1)))
+    y = 0
+    for image in images:
+        _paste(stack, image, (width - image.width) / 2, y)
+        y += image.height + gap
+    return stack, {"elements": [layer.element.id for layer in model.texts], "copyRenderer": "original-artwork"}
+
+
 def _smallest_panel(model: CreativeModel, W: int, H: int, fractions: list[float], horizontal: bool, reserve: float = 0.0) -> tuple[float, Image.Image | None, dict[str, Any]]:
     """The thinnest copy panel at which the headline is comfortably readable;
     the scene (hero + offer) gets everything else.
@@ -1512,6 +1601,17 @@ def _smallest_panel(model: CreativeModel, W: int, H: int, fractions: list[float]
         source_share = (panel.box[2] - panel.box[0]) / model.size[0] if horizontal else (panel.box[3] - panel.box[1]) / model.size[1]
     share_cap = max(0.28, min(0.5, source_share + 0.01))
 
+    retain_copy = W * H >= 0.65 * model.size[0] * model.size[1]
+    if retain_copy and min(W, H) >= 320 and model.texts and all(getattr(layer, "panel_art", None) is not None for layer in model.texts):
+        source_share = ((panel.box[3] - panel.box[1]) / model.size[1] if panel.side in {"top", "bottom"}
+                        else (panel.box[2] - panel.box[0]) / model.size[0])
+        fraction = v7._clamp(source_share, 0.40, 0.48)
+        bw = (W * fraction if horizontal else W) - 2 * margin
+        bh = (H if horizontal else H * fraction) - 1.6 * margin - reserve
+        if bw >= 16 and bh >= 32:
+            stack, info = _original_copy_stack(model, int(bw), int(bh))
+            return fraction, stack, info
+
     def attempt(fraction: float) -> tuple[float, Image.Image, dict[str, Any]] | None:
         if horizontal:
             box = (0, 0, W * fraction - 2 * margin, H - 2 * margin - reserve)
@@ -1519,7 +1619,7 @@ def _smallest_panel(model: CreativeModel, W: int, H: int, fractions: list[float]
             box = (0, 0, W - 2 * margin, H * fraction - 1.6 * margin - reserve)
         if box[2] <= 10 or box[3] <= 10:
             return None
-        stack, smeta = _compose_text_stack(model, box, target_cap=target_cap)
+        stack, smeta = _compose_text_stack(model, box, target_cap=target_cap, retain_copy=retain_copy)
         if stack is None:
             return None
         return fraction, stack, {**smeta, "targetCap": round(target_cap, 1), "panelShareCap": round(share_cap, 3)}
@@ -1557,6 +1657,32 @@ def _panel_logo(model: CreativeModel, canvas_size: tuple[int, int]) -> Image.Ima
     return _logo_image(model, W, H, W * 0.4)
 
 
+def _panel_footer(model: CreativeModel, W: int, H: int) -> Image.Image | None:
+    badges = []
+    for badge in model.badges:
+        if _overlaps(badge.box, model.scene_box):
+            continue
+        x0, y0, x1, y1 = badge.box
+        # The complete original fine-print row may already contain this stamp.
+        if any(getattr(layer, "panel_art", None) is not None and layer.box[0] <= x0 + 3
+               and layer.box[1] <= y0 + 3 and layer.box[2] >= x1 - 3 and layer.box[3] >= y1 - 3 for layer in model.texts):
+            continue
+        badges.append(badge)
+    if not badges:
+        return None
+    rows = []
+    for badge in badges:
+        # A disclosure printed on a flat panel belongs on that same colour.
+        original = Sprite(model.scene_clean.crop(badge.box).convert("RGBA"), badge.box)
+        rows.append(_scale_sprite(original, min(H * 0.045, badge.image.height * 1.3), W * 0.25 / len(badges)))
+    row = Image.new("RGBA", (sum(im.width for im in rows), max(im.height for im in rows)))
+    x = 0
+    for im in rows:
+        _paste(row, im, x, (row.height - im.height) / 2)
+        x += im.width
+    return row
+
+
 def _compose_stack(model: CreativeModel, W: int, H: int, meta: dict[str, Any]) -> Image.Image:
     panel = model.panel
     assert panel is not None
@@ -1564,13 +1690,16 @@ def _compose_stack(model: CreativeModel, W: int, H: int, meta: dict[str, Any]) -
     margin = 0.06 * min(W, H)
     panel_on_top = panel.side == "top"
     panel_logo = _panel_logo(model, (W, H))
-    reserve = panel_logo.height + margin * 0.6 if panel_logo is not None else 0.0
+    logo_space = panel_logo.height + margin * 0.6 if panel_logo is not None else 0.0
+    footer = _panel_footer(model, W, H)
+    footer_space = footer.height + margin * 0.3 if footer is not None else 0.0
+    reserve = logo_space + footer_space
     fraction, stack, smeta = _smallest_panel(model, W, H, [0.2, 0.23, 0.26, 0.3, 0.34, 0.38, 0.43, 0.5], horizontal=False, reserve=reserve)
     panel_h = int(round(H * fraction))
     scene_h = H - panel_h
     scene_y = panel_h if panel_on_top else 0
     scene_area = (0, scene_y, W, scene_y + scene_h)
-    logo_rect = _logo_rect(model, (W, H), scene_area) if model.logo_home == "scene" else None
+    logo_rect = _logo_rect(model, (W, H), scene_area) if model.logo_home == "scene" and getattr(model, "original_scene", None) is None else None
     top_band, bottom_band = margin * 0.5, scene_h - margin * 0.5
     if logo_rect is not None:
         if _logo_corner(model)[1] == "top":
@@ -1584,9 +1713,12 @@ def _compose_stack(model: CreativeModel, W: int, H: int, meta: dict[str, Any]) -
     y = py0 + (panel_h - content_h) / 2
     if panel_logo is not None:
         _paste(canvas, panel_logo, (W - panel_logo.width) / 2, y)
-        y += reserve
+        y += logo_space
     if stack is not None:
         _paste(canvas, stack, margin, y)
+        y += stack.height
+    if footer is not None:
+        _paste(canvas, footer, (W - footer.width) / 2, y + margin * 0.3)
     if logo_rect is not None:
         _paste(canvas, logo_rect[0], logo_rect[1][0], logo_rect[1][1])
     meta.update({"panelHeight": panel_h, "sceneHeight": scene_h, **placement.meta, **smeta})
@@ -1600,13 +1732,16 @@ def _compose_side(model: CreativeModel, W: int, H: int, meta: dict[str, Any]) ->
     margin = 0.06 * min(W, H)
     panel_left = panel.side == "left" or (panel.side in {"top", "bottom"} and _logo_corner(model)[0] == "right")
     panel_logo = _panel_logo(model, (W, H))
-    reserve = panel_logo.height + margin * 0.6 if panel_logo is not None else 0.0
+    logo_space = panel_logo.height + margin * 0.6 if panel_logo is not None else 0.0
+    footer = _panel_footer(model, W, H)
+    footer_space = footer.height + margin * 0.3 if footer is not None else 0.0
+    reserve = logo_space + footer_space
     fraction, stack, smeta = _smallest_panel(model, W, H, [0.3, 0.34, 0.38, 0.42, 0.47, 0.52], horizontal=True, reserve=reserve)
     panel_w = int(round(W * fraction))
     scene_w = W - panel_w
     scene_x = panel_w if panel_left else 0
     scene_area = (scene_x, 0, scene_x + scene_w, H)
-    logo_rect = _logo_rect(model, (W, H), scene_area) if model.logo_home == "scene" else None
+    logo_rect = _logo_rect(model, (W, H), scene_area) if model.logo_home == "scene" and getattr(model, "original_scene", None) is None else None
     top_band, bottom_band = margin * 0.5, H - margin * 0.5
     if logo_rect is not None:
         if _logo_corner(model)[1] == "top":
@@ -1620,9 +1755,12 @@ def _compose_side(model: CreativeModel, W: int, H: int, meta: dict[str, Any]) ->
     y = (H - content_h) / 2
     if panel_logo is not None:
         _paste(canvas, panel_logo, px0 + margin, y)
-        y += reserve
+        y += logo_space
     if stack is not None:
         _paste(canvas, stack, px0 + margin, y)
+        y += stack.height
+    if footer is not None:
+        _paste(canvas, footer, px0 + (panel_w - footer.width) / 2, y + margin * 0.3)
     if logo_rect is not None:
         _paste(canvas, logo_rect[0], logo_rect[1][0], logo_rect[1][1])
     meta.update({"panelWidth": panel_w, "sceneWidth": scene_w, **placement.meta, **smeta})
@@ -1681,6 +1819,13 @@ def _compose_overlay(model: CreativeModel, W: int, H: int, meta: dict[str, Any])
 def _headline_for_banner(layer: TextLayer, avail_w: float, avail_h: float, min_cap: float) -> tuple[Image.Image | None, bool]:
     """Largest headline that fits; falls back to the model's short wording
     when the full one would be unreadable."""
+
+    art = getattr(layer, "panel_art", None)
+    if art is not None:
+        k = min(avail_w / art.width, avail_h / art.height)
+        if k <= 0:
+            return None, False
+        return render_layer(layer, k, avail_w), False
 
     def fit(target: TextLayer) -> Image.Image | None:
         best = None
@@ -1751,18 +1896,31 @@ def _compose_banner(model: CreativeModel, W: int, H: int, meta: dict[str, Any]) 
     show_scene = (W / H >= 4.5 or W >= 600) and H >= 40
     attached_any = any(model.attached_badges)
     scene_w = int(round(v7._clamp(H * hero_w / max(1, hero_h) * 1.15, H * 1.2, W * 0.3))) if show_scene else 0
+    photo = getattr(model, "original_scene", None)
+    native_strip = show_scene and photo is not None and 1.6 <= photo.width / photo.height <= 0.45 * W / H
+    if native_strip:
+        scene_w = round(H * photo.width / photo.height)
+        canvas.paste(photo.resize((scene_w, H), Image.Resampling.LANCZOS), (0, 0))
+        x = scene_w + pad
+        meta["scene"] = "original-photo-strip"
     scene_logo = None
-    if show_scene and model.logo_home == "scene" and model.logo is not None:
+    if show_scene and not native_strip and model.logo_home == "scene" and model.logo is not None:
         scene_logo = _scale_sprite(model.logo, H * 0.24, max_w=scene_w * 0.55)
-    if show_scene:
-        scene_top = pad + scene_logo.height if scene_logo is not None else 2
-        placement = place_scene(model, scene_w, H, (2, scene_top, scene_w - 2, H - 2), with_badges=attached_any, fill=0.96)
+    brand_column = 0
+    if scene_logo is not None and W >= 600:
+        scene_logo = _scale_sprite(model.logo, H * 0.42, max_w=W * 0.12)
+        brand_column = round(scene_logo.width + pad)
+        scene_w = min(round(W * 0.32), scene_w + brand_column)
+    if show_scene and not native_strip:
+        scene_top = pad + scene_logo.height if scene_logo is not None and not brand_column else 2
+        placement = place_scene(model, scene_w, H, (brand_column + 2, scene_top, scene_w - 2, H - 2), with_badges=attached_any, fill=0.96)
         canvas.paste(placement.image, (0, 0))
         meta.update(placement.meta)
         x = scene_w + pad
     if scene_logo is not None:
-        _paste(canvas, scene_logo, pad * 0.5, pad * 0.5)
-    elif model.logo is not None:
+        logo_y = (H - scene_logo.height) / 2 if brand_column else pad * 0.5
+        _paste(canvas, scene_logo, pad * 0.5, logo_y)
+    elif model.logo is not None and not (native_strip and model.logo_home == "scene"):
         logo = _scale_sprite(model.logo, H * 0.42, max_w=W * 0.22)
         if _contrast(model.logo, tuple(background)) < 2.0:
             chip = Image.new("RGBA", (int(logo.width + 2 * pad), H), _logo_backdrop(model) + (255,))
@@ -1775,28 +1933,38 @@ def _compose_banner(model: CreativeModel, W: int, H: int, meta: dict[str, Any]) 
     cta_layer = next((l for l in model.texts if l.role in {"cta", "button"} or l.button is not None), None)
     cta_img = None
     if cta_layer is not None:
-        scale = (H * 0.56) / max(1, (cta_layer.box[3] - cta_layer.box[1]))
-        cta_img = render_layer(cta_layer, scale, W * 0.26)
-        cta_img.thumbnail((max(1, int(W * 0.26)), max(1, round(H - 2 * pad))), Image.Resampling.LANCZOS)
+        scale = (H * 0.50) / max(1, (cta_layer.box[3] - cta_layer.box[1]))
+        cta_img = render_layer(cta_layer, scale, W * 0.20)
+        cta_img.thumbnail((max(1, int(W * 0.20)), max(1, round(H - 2 * pad))), Image.Resampling.LANCZOS)
     right = W - pad - (cta_img.width + pad if cta_img is not None else 0)
     badge_img = None
     free_badges = [b for b, a in zip(model.badges, model.attached_badges) if not a]
-    if free_badges and not attached_any and H >= 48:
+    if free_badges and not attached_any and not native_strip and H >= 48:
         badge_img = _scale_sprite(free_badges[0], H * 0.84, max_w=W * 0.16)
-        if right - x - badge_img.width - pad < W * 0.33 or badge_img.height < max(18, H * 0.33):
+        if right - x - badge_img.width - pad < W * 0.17 or badge_img.height < max(18, H * 0.33):
             badge_img = None
         else:
             right -= badge_img.width + pad
     headline = next((layer for layer in model.texts if layer.role == "headline"), None)
     if headline is None:
         headline = min((layer for layer in model.texts if layer is not cta_layer), key=lambda layer: layer.priority, default=None)
+    headline_right = right
+    qualifiers = [layer for layer in model.texts if layer is not headline and layer is not cta_layer and layer.priority == 1]
+    for layer in reversed(qualifiers):
+        available = max(1, (headline_right - x) / (1 + len(qualifiers)))
+        source_height = max(1, layer.box[3] - layer.box[1])
+        qualifier = render_layer(layer, (H - 2 * pad) / source_height, available)
+        qualifier.thumbnail((max(1, int(available)), max(1, int(H - 2 * pad))), Image.Resampling.LANCZOS)
+        headline_right -= qualifier.width
+        _paste(canvas, qualifier, headline_right, (H - qualifier.height) / 2)
+        headline_right -= pad
     if headline is not None:
-        avail_w, avail_h = right - x, H - 2 * pad
+        avail_w, avail_h = headline_right - x, H - 2 * pad
         image, used_short = _headline_for_banner(headline, avail_w, avail_h, max(7.0, 0.11 * H))
         if image is not None:
             _paste(canvas, image, x + (avail_w - image.width) / 2, (H - image.height) / 2)
             meta["headlineShortVersion"] = used_short
-            meta["elements"] = [headline.element.id]
+            meta["elements"] = [headline.element.id, *(layer.element.id for layer in qualifiers)]
     if badge_img is not None:
         _paste(canvas, badge_img, right + pad, (H - badge_img.height) / 2)
         meta["bannerBadge"] = True
