@@ -183,6 +183,25 @@ class ResizeV7Tests(unittest.TestCase):
         self.assertLess(result[0, 8, 0], source[0, 0, 0])
         self.assertGreater(result[-1, 8, 0], source[-1, 0, 0])
 
+    def test_campaign_hierarchy_in_story_landscape_and_banner(self):
+        for width, height in [(1080, 1151), (1200, 552), (728, 90)]:
+            with self.subTest(size=(width, height)):
+                _, meta = r7.compose(self.model, width, height)
+                logo, offer, hero = (meta[key] for key in ("brandBox", "offerBox", "heroBox"))
+                self.assertEqual(meta["badgeMode"], "positioned-on-hero")
+                self.assertFalse(r7._overlaps(logo, offer))
+                self.assertTrue(r7._overlaps(offer, hero))
+                for left, top, right, bottom in (logo, offer, hero):
+                    self.assertTrue(0 <= left < right <= width and 0 <= top < bottom <= height)
+                if meta["family"] != "banner":
+                    scene_width = meta.get("sceneWidth", width)
+                    scene_height = meta.get("sceneHeight", height)
+                    self.assertLessEqual(logo[0], .06 * scene_width)
+                    self.assertLessEqual(logo[1], .06 * scene_height)
+                    self.assertGreater(hero[2]-hero[0], .55 * scene_width)
+                    self.assertGreater(offer[2]-offer[0], .32 * scene_width)
+                    self.assertGreater(meta["headlineSize"][0], .65 * meta.get("panelWidth", width))
+
     def test_dense_copy_does_not_move_the_photo_panel_boundary(self):
         source = Image.open(self.path).convert("RGB")
         # A wide headline and button interrupt most scanlines in the panel.
