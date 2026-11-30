@@ -28,6 +28,7 @@ import json
 import math
 import os
 import time
+import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
@@ -1765,6 +1766,11 @@ def _reflow_art(layer: TextLayer, width: int, height: int, background: tuple[int
     art = layer.panel_art
     original = _fit_copy_art(art, width, height)
     lines = layer.element.source_lines
+    # Geometric word slicing scans left to right and inserts word spaces.
+    # Keep the original lettering intact where that would change reading order.
+    text = " ".join(lines)
+    if v7._script_of(text) == "cjk" or any(unicodedata.bidirectional(c) in {"R", "AL"} for c in text):
+        return original
     if layer.role == "headline" and any(line.rstrip().endswith((".", "!", "?")) for line in lines[:-1]):
         return original
     if not 2 <= len(lines) <= 5 or len(" ".join(lines).split()) > 20:
