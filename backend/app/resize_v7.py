@@ -29,7 +29,7 @@ import math
 import os
 import time
 import unicodedata
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable
 
@@ -1164,6 +1164,10 @@ def place_scene(
             oy = area_h - sh_s
         elif hy0 <= sy0 + 3:
             oy = 0.0
+    if align_base:
+        # A source-edge anchor must also respect the reserved brand/offer slot.
+        ox = min(max(ox, bx0 - ix0 * scale), bx1 - ix1 * scale)
+        oy = min(max(oy, by0 - iy0 * scale), by1 - iy1 * scale)
     resample = Image.Resampling.LANCZOS
     scaled = source.resize((max(1, round(sw_s)), max(1, round(sh_s))), resample)
     meta: dict[str, Any] = {"sceneScale": round(scale, 3), "scene": "cover-crop", "badgesInScene": with_badges}
@@ -1365,13 +1369,6 @@ def _campaign_scene(
     """Give the product the photographic area, then anchor brand and offer independently."""
     pad = max(3, round(min(w, h) * (0.045 if not banner else 0.055)))
     cut_right = model.hero_box[2] >= model.scene_box[2] - 3
-    # Keep recognisable product details below the offer. A source-edge crop
-    # stays on that edge. On a leaderboard reserve the leading end for branding.
-    left = w * 0.35 if banner else (0 if cut_right else w * 0.03)
-    top = 0 if banner else h * 0.045
-    safe = (left, top, w if cut_right else w - pad, h)
-    placement = place_scene(model, w, h, safe, with_badges=False, fill=0.995, align_base=True)
-    canvas = placement.image.convert("RGBA")
     logo = _brand_art(model)
     badge = _framed_offer(offer)
 
@@ -1379,20 +1376,37 @@ def _campaign_scene(
         k = min(mw / art.width, mh / art.height)
         return art.resize((max(1, round(k * art.width)), max(1, round(k * art.height))), Image.Resampling.LANCZOS)
 
+    hx, hy, hx1, hy1 = model.hero_box
+    right = w if cut_right else w - pad
+    lx, ly = pad, pad
     if banner:
-        logo = fitted(logo, w * 0.22, h * 0.60)
-        badge = fitted(badge, w * 0.37, h * 0.86)
-        lx, ly = pad, (h - logo.height) // 2
-        bx, by = max(lx + logo.width + pad, round(w * 0.36)), pad
+        logo = fitted(logo, w * .20, h * .58)
+        badge = fitted(badge, w * .31, h * .82)
+        bx, by = lx + logo.width + pad, (h - badge.height) // 2
+        ly = (h - logo.height) // 2
+        safe = (bx + badge.width + pad, 0, right, h)
     else:
-        logo = fitted(logo, w * 0.24, h * 0.235)
-        badge = fitted(badge, w * 0.46, h * 0.43)
-        lx, ly = pad, pad
-        # The offer sits across the upper body, leaving the grille and wheels visible.
-        bx = max(pad, round(w * 0.18)) if cut_right else w - pad - badge.width
-        hero_top = placement.offset[1] + (model.hero_box[1] - model.scene_box[1]) * placement.scale
-        by = round(min(h * 0.46, max(h * 0.07, hero_top - badge.height * 0.35)))
-        by = min(h - pad - badge.height, max(ly + logo.height + pad if bx < lx + logo.width + pad else pad, by))
+        logo = fitted(logo, w * .23, h * .22)
+        # Compare a top row with a side column. Each reserves real space for
+        # the entire offer outline before fitting the subject, including on edits.
+        choices = []
+        for share in (.34, .40, .46):
+            badge_size = fitted(badge, w * share, h * .38)
+            bw, bh = badge_size.size
+            header = (pad, pad + max(logo.height, bh) + pad, right, h)
+            column = (pad + max(logo.width, bw) + pad, pad, right, h)
+            for bounds, x, y in ((header, w - pad - bw, pad),
+                                 (column, pad, max(ly + logo.height + pad, (h - bh) // 2))):
+                scale = min((bounds[2]-bounds[0])/(hx1-hx), (bounds[3]-bounds[1])/(hy1-hy))
+                if scale > 0 and y + bh <= h - pad and not _overlaps(
+                    (lx, ly, lx + logo.width, ly + logo.height), (x, y, x + bw, y + bh)
+                ):
+                    # Prefer a prominent subject once the offer is comfortably readable.
+                    score = scale * (bw / w) ** .55
+                    choices.append((score, bounds, x, y, badge_size))
+        _, safe, bx, by, badge = max(choices, key=lambda entry: entry[0])
+    placement = place_scene(model, w, h, safe, with_badges=False, fill=.995, align_base=True)
+    canvas = placement.image.convert("RGBA")
     _paste(canvas, logo, lx, ly)
     _paste(canvas, badge, bx, by)
     placement.image = canvas
@@ -1401,7 +1415,7 @@ def _campaign_scene(
     ox, oy = placement.offset
     placement.meta.update(
         {
-            "badgeMode": "positioned-on-hero",
+            "badgeMode": "separate-from-hero",
             "badgesInScene": True,
             "brandBox": [lx, ly, lx + logo.width, ly + logo.height],
             "offerBox": [bx, by, bx + badge.width, by + badge.height],
@@ -1685,8 +1699,10 @@ def preserve_source(source: Image.Image, width: int, height: int, content_box: B
 
 
 def compose(
-    model: CreativeModel, W: int, H: int, *, content_box: Box | None = None,
+    model: CreativeModel, W: int, H: int, *, content_box: Box | None = None, native_cta: bool = False,
 ) -> tuple[Image.Image, dict[str, Any]]:
+    if native_cta:
+        model = replace(model, texts=[layer for layer in model.texts if layer.role not in {"cta", "button"} and layer.button is None])
     frame_w, frame_h = W, H
     left, top, right, bottom = content_box or (0, 0, W, H)
     W, H = right - left, bottom - top
@@ -1702,6 +1718,7 @@ def compose(
     else:
         family = "overlay"
     meta["family"] = family
+    meta["nativeCta"] = native_cta
     if family == "same-aspect":
         canvas = _compose_same_aspect(model, W, H, meta)
     elif family == "banner":
@@ -1854,7 +1871,7 @@ def _campaign_copy(model: CreativeModel, width: int, height: int) -> tuple[Image
     actions = [l for l in model.texts if l.button or l.role == "cta"]
     body = [l for l in model.texts if l.role not in {"headline", "cta"} and not l.button and l.priority < 3]
     foot = [l for l in model.texts if l.priority == 3]
-    if any(len(group) != 1 for group in (head, actions, body)) or len(foot) > 1:
+    if len(head) != 1 or len(body) != 1 or len(actions) > 1 or len(foot) > 1:
         return None
     color = model.panel.color
     gap = max(3, round(min(width, height) * 0.027))
@@ -1862,12 +1879,17 @@ def _campaign_copy(model: CreativeModel, width: int, height: int) -> tuple[Image
     main_h = height - (footer.height + gap if footer else 0)
     # Across a broad panel the supporting message and button share a baseline,
     # freeing the full width and most of the height for the headline.
-    wide = width / main_h > 1.65 and len(body[0].element.source_lines) > 1
+    wide = bool(actions) and width / main_h > 1.65 and len(body[0].element.source_lines) > 1
     title_share = 0.72 if wide else (0.52 if len(body[0].element.source_lines) > 1 else 0.64)
+    if not actions:
+        title_share = .67 if len(body[0].element.source_lines) > 1 else .75
     title_h = round(main_h * title_share)
     title = _reflow_art(head[0], width, title_h, color)
     rest = main_h - title.height - gap
-    if wide:
+    if not actions:
+        support = _reflow_art(body[0], width, rest, color)
+        support_h = support.height
+    elif wide:
         action = _fit_copy_art(actions[0].panel_art, round(width * 0.38), rest)
         support = _reflow_art(body[0], width - action.width - 2 * gap, rest, color)
         support_h = max(action.height, support.height)
@@ -1887,7 +1909,8 @@ def _campaign_copy(model: CreativeModel, width: int, height: int) -> tuple[Image
         _paste(stack, action, x + support.width + 2 * gap, y + (support_h - action.height) / 2)
     else:
         _paste(stack, support, (width - support.width) / 2, y)
-        _paste(stack, action, (width - action.width) / 2, y + support.height + gap)
+        if actions:
+            _paste(stack, action, (width - action.width) / 2, y + support.height + gap)
     if footer:
         _paste(stack, footer, (width - footer.width) / 2, ink_h - footer.height)
     return stack, {
@@ -1955,11 +1978,14 @@ def _smallest_panel(model: CreativeModel, W: int, H: int, fractions: list[float]
         if horizontal:
             fraction = v7._clamp(source_share, .48, .50)
         elif W < H:
-            fraction = v7._clamp(source_share, .47, .49)
+            fraction = v7._clamp(source_share, .32, .35) if not any(l.role in {"cta", "button"} for l in model.texts) else v7._clamp(source_share, .38, .42)
         else:
             fraction = v7._clamp(source_share, .42, .46)
         bw = (W * fraction if horizontal else W) - 2 * margin
-        bh = (H if horizontal else H * fraction) - 1.6 * margin - reserve
+        vertical_padding = 1.6 * margin
+        if not horizontal and W < H and not any(layer.button or layer.role in {"cta", "button"} for layer in model.texts):
+            vertical_padding = max(12, H * .022)
+        bh = (H if horizontal else H * fraction) - vertical_padding - reserve
         if bw >= 16 and bh >= 32:
             stack, info = _original_copy_stack(model, int(bw), int(bh))
             return fraction, stack, info
@@ -2362,11 +2388,11 @@ def _logo_backdrop(model: CreativeModel) -> tuple[int, int, int]:
 # ---------------------------------------------------------------------------
 
 
-def compose_adjusted(model: CreativeModel, W: int, H: int, zoom: float = 1.0, dx: float = 0.0, dy: float = 0.0, *, content_box: Box | None = None) -> tuple[Image.Image, dict[str, Any]]:
+def compose_adjusted(model: CreativeModel, W: int, H: int, zoom: float = 1.0, dx: float = 0.0, dy: float = 0.0, *, content_box: Box | None = None, native_cta: bool = False) -> tuple[Image.Image, dict[str, Any]]:
     adjustments = {"zoom": zoom, "dx": dx, "dy": dy}
     token = SCENE_ADJUST.set(adjustments if (zoom, dx, dy) != (1.0, 0.0, 0.0) else {})
     try:
-        image, meta = compose(model, W, H, content_box=content_box)
+        image, meta = compose(model, W, H, content_box=content_box, native_cta=native_cta)
     finally:
         SCENE_ADJUST.reset(token)
     meta["manualAdjust"] = adjustments
@@ -2381,6 +2407,7 @@ def resize_creative(
     ocr_lines: list[v7.OcrLine] | None = None,
     model: CreativeModel | None = None,
     content_boxes: dict[str, Box] | None = None,
+    native_cta_placements: set[str] | None = None,
     inpaint: Callable[[Image.Image, Image.Image], Image.Image | None] | None = None,
 ) -> tuple[dict[str, tuple[Image.Image, dict[str, Any]]], CreativeModel]:
     model = model or decompose(image_path, vision_caller=vision_caller, ocr_lines=ocr_lines, inpaint=inpaint)
@@ -2390,13 +2417,15 @@ def resize_creative(
         started = time.time()
         content_box = (content_boxes or {}).get(placement_id)
         try:
-            image, meta = compose(model, width, height, content_box=content_box)
+            image, meta = compose(model, width, height, content_box=content_box, native_cta=placement_id in (native_cta_placements or ()))
             meta.update({"provider": "local", "strategy": f"resize_v7_{meta.get('family')}", "productionReady": True})
         except Exception as exc:  # pragma: no cover - defensive
             import traceback
 
             traceback.print_exc()
             print(f"[resize-v7] compose failed for {placement_id}: {exc}", flush=True)
+            if placement_id in (native_cta_placements or ()):
+                raise v7.LocalizeError("Unable to render the creative for the native CTA placement.") from exc
             image = preserve_source(Image.open(image_path).convert("RGB"), width, height, content_box)
             meta = {"provider": "local", "strategy": "resize_v7_failed", "productionReady": False, "error": str(exc)[:300]}
         meta["seconds"] = round(time.time() - started, 2)

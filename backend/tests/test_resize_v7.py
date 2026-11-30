@@ -188,9 +188,10 @@ class ResizeV7Tests(unittest.TestCase):
             with self.subTest(size=(width, height)):
                 _, meta = r7.compose(self.model, width, height)
                 logo, offer, hero = (meta[key] for key in ("brandBox", "offerBox", "heroBox"))
-                self.assertEqual(meta["badgeMode"], "positioned-on-hero")
+                self.assertEqual(meta["badgeMode"], "separate-from-hero")
                 self.assertFalse(r7._overlaps(logo, offer))
-                self.assertTrue(r7._overlaps(offer, hero))
+                self.assertGreaterEqual(max(hero[0]-offer[2], offer[0]-hero[2], hero[1]-offer[3], offer[1]-hero[3]), 3)
+                self.assertFalse(r7._overlaps(logo, hero))
                 for left, top, right, bottom in (logo, offer, hero):
                     self.assertTrue(0 <= left < right <= width and 0 <= top < bottom <= height)
                 if meta["family"] != "banner":
@@ -232,6 +233,26 @@ class ResizeV7Tests(unittest.TestCase):
         self.assertIn("sub", banner["elements"])
         _, story = r7.compose(self.model, 1080, 1920, content_box=(0, 308, 1080, 1459))
         self.assertEqual(story["elements"], ["head", "sub", "cta", "fine"])
+
+    def test_native_button_is_placement_specific_and_survives_edit(self):
+        from app.main import _placement_has_native_cta
+        for pid in ("instagram-story", "story-image", "social-feed-square", "wide-landscape", "google-responsive-landscape"):
+            self.assertTrue(_placement_has_native_cta(pid))
+        for pid in ("custom-display", "gdn-728x90"):
+            self.assertFalse(_placement_has_native_cta(pid))
+        safe = (0, 308, 1080, 1459)
+        targets = [("story-image", 1080, 1920), ("custom-display", 1080, 1920)]
+        results, _ = r7.resize_creative(self.path, targets, model=self.model,
+            content_boxes={p: safe for p, _, _ in targets}, native_cta_placements={"story-image"})
+        story = results["story-image"][1]
+        self.assertIn("cta", results["custom-display"][1]["elements"])
+        self.assertNotIn("cta", story["elements"])
+        self.assertGreater(story["panelHeight"], 0)
+        self.assertLessEqual(story["panelHeight"], (safe[3]-safe[1]) * .36)
+        for zoom, dx, dy in ((.5, -40, -40), (2, 40, 40)):
+            _, edit = r7.compose_adjusted(self.model, 1080, 1920, zoom, dx, dy, content_box=safe, native_cta=True)
+            self.assertNotIn("cta", edit["elements"])
+            self.assertFalse(r7._overlaps(edit["offerBox"], edit["heroBox"]))
 
     def test_leaderboard_retains_only_primary_copy(self):
         image, meta = r7.compose(self.model, 728, 90)

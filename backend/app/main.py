@@ -11691,14 +11691,9 @@ def _suppress_cta_button(
     return result
 
 
-# Meta and TikTok placement prefixes â€” these platforms render their own CTA buttons
-_NATIVE_CTA_PLATFORMS = {"meta_", "facebook_", "instagram_", "tiktok_"}
-
-
 def _placement_has_native_cta(placement_id: str) -> bool:
-    """Return True if the platform provides its own CTA button natively."""
-    pid = (placement_id or "").lower()
-    return any(pid.startswith(prefix) for prefix in _NATIVE_CTA_PLATFORMS)
+    pid = canonical_placement_id((placement_id or "").lower().replace("_", "-"))
+    return "cta" in SHARED_PREVIEW_PLACEMENT_MAP.get(pid, {}).get("uiElements", ())
 
 
 def smart_resize_image(
@@ -14913,13 +14908,20 @@ def render_native_placement_preview(
         draw.text((canvas_width - 38, 30), "Ad", fill=gray, font=get_font(10, bold=True), anchor="ra")
         draw_text_block(38, 84, metadata["headline"], 20, black, canvas_width // 2 - 64, bold=True, max_lines=3)
         draw_text_block(38, 170, metadata["description"], 12, gray, canvas_width // 2 - 64, max_lines=4)
-        cta = (38, canvas_height - 68, 180, canvas_height - 28)
-        draw.rounded_rectangle(cta, radius=18, fill=black)
-        draw.text(((cta[0] + cta[2]) // 2, cta[1] + 11), metadata["ctaText"], fill=white, font=get_font(11, bold=True), anchor="ma")
         asset_box = (canvas_width // 2 + 20, 94, canvas_width - 36, canvas_height - 42)
         paste_asset(asset_box)
+        ui_elements_rendered.extend(["publisher_header", "headline", "description"])
+
+    if _placement_has_native_cta(placement_id) and "cta" not in ui_elements_rendered:
+        if shell in {"google_responsive_landscape", "google_responsive_square"}:
+            x, y = slot_x, slot_bottom + 64
+        else:
+            x, y = 38, canvas_height - 68
+        cta = (x, y, x + 142, y + 36)
+        draw.rounded_rectangle(cta, radius=12, fill=blue)
+        draw.text((x + 71, y + 10), metadata["ctaText"], fill=white, font=get_font(11, bold=True), anchor="ma")
         boxes["cta"] = list(cta)
-        ui_elements_rendered.extend(["publisher_header", "headline", "description", "cta"])
+        ui_elements_rendered.append("cta")
 
     safe_area = {"warnings": warnings}
     preview_template_used = {
@@ -18711,11 +18713,14 @@ def build_resize_v7_renders(
             pid: resize_v7.placement_content_box(width, height, placement_overlay_zones(pid))
             for pid, width, height in targets
         }
+        native_cta = {pid for pid, _, _ in targets if _placement_has_native_cta(pid)}
         model_path = None
         focus_bbox = (0, 0, source_image.width, source_image.height)
         try:
-            results, model = resize_v7.resize_creative(image_path, targets, content_boxes=content_boxes, inpaint=lama)
+            results, model = resize_v7.resize_creative(image_path, targets, content_boxes=content_boxes, native_cta_placements=native_cta, inpaint=lama)
         except localize_v7.LocalizeError as exc:
+            if native_cta:
+                raise HTTPException(status_code=422, detail="Unable to separate the artwork for the platform-provided button. Please retry Resize.") from exc
             print(f"[resize-v7] {image_path.name}: layer analysis unavailable: {exc}", flush=True)
             results = {
                 pid: (
@@ -19121,6 +19126,7 @@ def regenerate_resize_asset(job_dir: Path, asset_meta: dict[str, Any], edit: Edi
             model, width, height,
             zoom=max(0.5, min(2.0, edit.scale / 100.0)), dx=float(edit.x), dy=float(edit.y),
             content_box=resize_v7.placement_content_box(width, height, zones),
+            native_cta=_placement_has_native_cta(asset_meta.get("placement_id") or "custom-display"),
         )
         output_path = job_dir / asset_meta["filename"]
         save_image_output(rendered, output_path, output_path.suffix.lower().lstrip(".") or "png")
