@@ -50,6 +50,7 @@
         "mobile_feed_header",
         "feed_asset",
         "social_actions",
+        "cta",
         "caption"
       ],
       "deviceFrame": true,
@@ -128,6 +129,7 @@
         "mobile_feed_header",
         "feed_asset",
         "social_actions",
+        "cta",
         "caption"
       ],
       "deviceFrame": true,
@@ -283,6 +285,7 @@
         "desktop_feed_header",
         "wide_asset",
         "link_metadata",
+        "cta",
         "social_actions"
       ],
       "deviceFrame": false,

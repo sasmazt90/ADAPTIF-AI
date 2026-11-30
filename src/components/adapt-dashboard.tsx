@@ -1316,7 +1316,7 @@ function Preview({ placement, mode, device, copy, x, y, opacity, scale, fit, ima
             <p className="text-[10px] font-black uppercase text-[#0f766e]">Native publisher</p>
             <h3 className="text-xl font-black">{metadata.headline}</h3>
             <p className="text-sm leading-6 text-[#555]">{metadata.description}</p>
-            <button type="button" className="rounded-full bg-[#151515] px-4 py-2 text-[11px] font-bold text-white">{metadata.ctaText}</button>
+            {template.uiElements.includes("cta") && <button type="button" className="rounded-full bg-[#151515] px-4 py-2 text-[11px] font-bold text-white">{metadata.ctaText}</button>}
           </div>
           <div>
             <p className="mb-1 text-right text-[9px] font-semibold uppercase text-[#777]">Advertisement</p>
